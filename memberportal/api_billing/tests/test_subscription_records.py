@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from api_billing.models import ProcessedStripeEvent
 from api_billing.views import PaymentPlanSignup
 from profile.models import Profile
 from subscriptions.models import Subscription
@@ -251,3 +252,77 @@ def test_a_deleted_subscription_ends_it(post_webhook, stripe_event, stripe_api):
     assert current(profile) is None
     subscription.refresh_from_db()
     assert subscription.state == Subscription.State.CANCELLED
+
+
+class TestWebhooksFindTheSubscriptionTheyName:
+    """The customer only identifies the payer. The event's subscription id picks
+    out which of the payer's subscriptions it is about, and only the current one
+    is acted on."""
+
+    @pytest.fixture
+    def returning_member(self):
+        # Left once and signed up again: an ended subscription, then this one.
+        profile = member(subscription_status="active", stripe_customer_id=CUSTOMER_ID)
+        Subscription.objects.create(
+            payer=profile,
+            state=Subscription.State.CANCELLED,
+            legacy_status="inactive",
+            external_ref="sub_old",
+        )
+        return profile
+
+    def test_an_event_for_an_earlier_subscription_is_ignored(
+        self, post_webhook, stripe_event, stripe_api, returning_member
+    ):
+        stripe_event(
+            event=build_event(
+                "customer.subscription.deleted",
+                {"id": "sub_old", "customer": CUSTOMER_ID},
+            )
+        )
+
+        post_webhook()
+
+        assert current(returning_member).external_ref == SUBSCRIPTION_ID
+        assert stripe_api.calls == []
+        assert not ProcessedStripeEvent.objects.exists()
+
+    @pytest.mark.override_config(ENABLE_STRIPE_MEMBERSHIP_PAYMENTS=True)
+    def test_a_payment_on_an_earlier_subscription_alerts_an_admin(
+        self,
+        post_webhook,
+        stripe_event,
+        returning_member,
+        outbox,
+        django_capture_on_commit_callbacks,
+    ):
+        stripe_event(
+            event=build_event("invoice.paid", build_invoice(subscription="sub_old"))
+        )
+
+        with django_capture_on_commit_callbacks(execute=True):
+            post_webhook()
+
+        assert current(returning_member).external_ref == SUBSCRIPTION_ID
+        assert [message["Subject"] for message in outbox] == [
+            f"Action Required: untracked payment from "
+            f"{returning_member.get_full_name()}"
+        ]
+
+    def test_the_billing_columns_decide_which_subscription_is_current(
+        self, post_webhook, stripe_event, stripe_api
+    ):
+        # Changed past the writer, as older code does after a rollback.
+        profile = member(subscription_status="active", stripe_customer_id=CUSTOMER_ID)
+        Profile.objects.filter(pk=profile.pk).update(stripe_subscription_id="sub_new")
+        stripe_event(
+            event=build_event(
+                "customer.subscription.deleted",
+                {"id": "sub_new", "customer": CUSTOMER_ID},
+            )
+        )
+
+        post_webhook()
+
+        assert current(profile) is None
+        assert Profile.objects.get(pk=profile.pk).stripe_subscription_id is None

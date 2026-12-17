@@ -23,7 +23,7 @@ from sentry_sdk import capture_exception
 from profile.models import CancelTriggeredBy, SignupTriggeredBy
 from services.email_i18n import ADMIN_EMAIL_LANGUAGE, member_email_translation
 from services.emails import send_email_to_admin
-from subscriptions import records, transitions
+from subscriptions import payments, records, transitions
 from subscriptions.transitions import Event, Outcome
 
 from .stripe_utils import (
@@ -67,16 +67,43 @@ class WebhookContext:
 SUBSCRIPTION_EVENTS = ("customer.subscription.updated", "customer.subscription.deleted")
 
 
-def classify_event_scope(event_type, data, profile):
+def event_subscription_id(event_type, data):
+    """The Stripe subscription an event is about, if any."""
+    if event_type in SUBSCRIPTION_EVENTS:
+        return data.get("id")
+    return invoice_subscription_id(data)
+
+
+def named_subscription(event_type, data, profile):
+    """The payer's Subscription row for the Stripe subscription the event
+    names, or None if they have none.
+
+    The Stripe customer only identifies the payer; the event's subscription id
+    picks out which of their subscriptions it is about. The caller adopts the
+    member's billing columns first, so their current row says what the columns
+    say.
+    """
+    subscription_id = event_subscription_id(event_type, data)
+    if not subscription_id:
+        return None
+    current = profile.current_subscription
+    if current is not None and current.external_ref == subscription_id:
+        return current
+    return payments.subscription_for(profile, subscription_id)
+
+
+def classify_event_scope(event_type, data, profile, subscription):
     """Decide whether an event concerns the member's current subscription.
 
-    The customer may own unrelated invoices/subs (admin one-offs, memberbucks,
+    `subscription` is the row the event names (named_subscription). The
+    customer may own unrelated invoices/subs (admin one-offs, memberbucks,
     replayed cancelled subs) that we must not act on.
     """
+    is_current = (
+        subscription is not None and subscription.pk == profile.current_subscription_id
+    )
     if event_type in SUBSCRIPTION_EVENTS:
-        if data.get("id") != profile.stripe_subscription_id:
-            return EventScope.IGNORE
-        return EventScope.IN_SCOPE
+        return EventScope.IN_SCOPE if is_current else EventScope.IGNORE
 
     subscription_id = invoice_subscription_id(data)
     if not subscription_id:
@@ -97,7 +124,7 @@ def classify_event_scope(event_type, data, profile):
             capture_exception(UnrecognisedInvoiceSchema(message))
         return EventScope.IGNORE
 
-    if subscription_id != profile.stripe_subscription_id:
+    if not is_current:
         # Money has arrived against a subscription we no longer track — the
         # member's own late payment on a cancelled subscription, or one they
         # have since replaced. We cannot act on it (there is nothing left to

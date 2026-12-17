@@ -18,6 +18,7 @@ from .webhook_handlers import (
     WebhookContext,
     classify_event_scope,
     handle_orphan_invoice_paid,
+    named_subscription,
 )
 
 from rest_framework import status, permissions
@@ -1375,10 +1376,16 @@ class StripeWebhook(StripeAPIView):
                 capture_exception(e)
                 return Response()
 
+            # The billing columns win any disagreement with the subscription
+            # rows (an edit in the Django admin, or older code after a
+            # rollback), so bring the rows in line before reading them.
+            records.adopt_profile_columns(locked_profile)
+            subscription = named_subscription(event_type, data, locked_profile)
+
             # Run the scope check BEFORE the dedup insert so an out-of-scope
             # event doesn't poison its own retries — fix it, redeliver, and
             # processing picks up cleanly.
-            scope = classify_event_scope(event_type, data, locked_profile)
+            scope = classify_event_scope(event_type, data, locked_profile, subscription)
             if scope is EventScope.IGNORE:
                 return Response()
 
