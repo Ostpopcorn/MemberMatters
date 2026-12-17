@@ -52,6 +52,7 @@ def _upsert(source, check, finding, now, result):
         "details": _details(finding),
         "profile_id": finding.profile_id,
         "subscription_id": finding.subscription_pk,
+        "payment_id": finding.payment_pk,
         "stripe_ref": finding.stripe_ref,
         "last_seen": now,
     }

@@ -265,7 +265,9 @@ It runs when `ENABLE_STRIPE_MEMBERSHIP_PAYMENTS` and `BILLING_AUDIT_ENABLED` are
 * live subscriptions in Stripe that no member tracks, which may bill someone twice or for nothing;
 * plans whose Stripe price is missing, archived or differs from the plan;
 * a webhook endpoint for this site that is missing, disabled or lacks one of the six events listed under `STRIPE_WEBHOOK_SECRET`, and billing events Stripe couldn't deliver in the last 7 days;
-* members whose row in the subscription table disagrees with the billing fields on their profile, which should only happen after going back to an older version (see [Upgrading](/docs/UPGRADING.md)).
+* members whose row in the subscription table disagrees with the billing fields on their profile, which should only happen after going back to an older version (see [Upgrading](/docs/UPGRADING.md));
+* payments that look wrong: an open Stripe invoice not recorded as unpaid, a paid payment with no payment date, a payment of nothing, or two payments for the same time;
+* members whose subscription status their payments don't explain, such as an invoice-billed member who is active with no paid payment recorded. Until none is left, the status can't be worked out from payments, which a later version will do.
 
 Each issue shows what MemberMatters and Stripe each say, the likely cause and what to do next. A member's issues also show on their Billing tab, with a button to re-check just that member.
 

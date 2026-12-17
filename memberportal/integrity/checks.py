@@ -10,11 +10,13 @@ automatic repair would hide the bug that caused the drift.
 
 import dataclasses
 from collections import defaultdict
+from datetime import timedelta
 from typing import Callable
 
 from django.utils import timezone
 
-from subscriptions.models import Subscription
+from subscriptions.models import Payment, Subscription
+from subscriptions.payments import derived_status
 
 from .models import Severity, Source
 from .data import (
@@ -872,13 +874,250 @@ def current_subscription_cancelled(ctx):
         )
 
 
+def _payment_finding(check, local, payment, severity, message, **kwargs):
+    """A finding about one payment, keyed by that payment."""
+    kwargs.setdefault("stripe_ref", payment.external_ref or "")
+    return Finding(
+        check=check,
+        severity=severity,
+        subject=f"payment:{payment.pk}",
+        message=message,
+        profile_id=local.profile_id,
+        subscription_pk=local.subscription_pk,
+        payment_pk=payment.pk,
+        **kwargs,
+    )
+
+
+BACKFILL_HINT = (
+    "Run manage.py backfill_billing_history --member with the member's user ID, "
+    "which reads their invoices from Stripe again."
+)
+
+
+def payment_without_paid_date(ctx):
+    for local in ctx.local:
+        for payment in local.payments:
+            if payment.state != Payment.State.PAID or payment.paid_at is not None:
+                continue
+            yield _payment_finding(
+                "payment_without_paid_date",
+                local,
+                payment,
+                Severity.WARNING,
+                "Paid, with no payment date",
+                mm=f"payment {payment.external_ref or payment.pk} paid, no date",
+                cause="It was recorded from a report that didn't say when it was paid.",
+                action=BACKFILL_HINT,
+            )
+
+
+def payment_without_amount(ctx):
+    for local in ctx.local:
+        for payment in local.payments:
+            if payment.state == Payment.State.VOID or payment.amount_cents != 0:
+                continue
+            yield _payment_finding(
+                "payment_without_amount",
+                local,
+                payment,
+                Severity.WARNING,
+                "A payment of nothing",
+                mm=(
+                    f"payment {payment.external_ref or payment.pk} {payment.state}, "
+                    f"{_money(0, payment.currency)}"
+                ),
+                cause=(
+                    "A full discount or a free trial, or an invoice recorded "
+                    "without its amount."
+                ),
+                action=(
+                    "If the member pays nothing on purpose, acknowledge this issue. "
+                    f"Otherwise check the invoice in Stripe. {BACKFILL_HINT}"
+                ),
+            )
+
+
+def _period_text(payment):
+    return f"{_day(payment.period_start)} to {_day(payment.period_end)}"
+
+
+def overlapping_payments(ctx):
+    for local in ctx.local:
+        dated = sorted(
+            (
+                payment
+                for payment in local.payments
+                if payment.state != Payment.State.VOID
+                and payment.period_start is not None
+                and payment.period_end is not None
+            ),
+            key=lambda payment: (payment.period_start, payment.pk),
+        )
+        for earlier, later in zip(dated, dated[1:]):
+            if later.period_start >= earlier.period_end:
+                continue
+            yield _payment_finding(
+                "overlapping_payments",
+                local,
+                later,
+                Severity.WARNING,
+                "Two payments for the same time",
+                mm=(
+                    f"{earlier.external_ref or earlier.pk} pays for "
+                    f"{_period_text(earlier)}, {later.external_ref or later.pk} for "
+                    f"{_period_text(later)}"
+                ),
+                cause=(
+                    "A change of plan in Stripe bills the time the plans overlap, "
+                    "or the same period was invoiced twice."
+                ),
+                action=(
+                    "Check both invoices in Stripe, and void one raised by mistake."
+                ),
+            )
+
+
+def derived_status_mismatch(ctx):
+    for local in ctx.local:
+        if local.subscription_state is None or ctx.is_deferred(local.profile_id):
+            continue
+        derived = derived_status(
+            local.subscription_state, local.billing_method, local.paid
+        )
+        if derived == local.status:
+            continue
+        if not local.payments:
+            cause = (
+                "No payment is recorded for this subscription, so it reads as "
+                "an invoice signup not yet paid. The payments from before "
+                "MemberMatters recorded them haven't been filled in."
+            )
+            action = (
+                "Run manage.py backfill_billing_history, which fills in every "
+                "member's payments from Stripe."
+            )
+        else:
+            cause = (
+                "The status and the payments recorded for the subscription "
+                "disagree: a payment Stripe reported that never arrived here, or "
+                "a status changed by hand."
+            )
+            action = (
+                "Compare the member's invoices in Stripe with their payments on "
+                f"the subscription in the Django admin. {BACKFILL_HINT}"
+            )
+        yield _finding(
+            "derived_status_mismatch",
+            local,
+            Severity.CRITICAL,
+            f"Payments say {derived}, the status says {local.status}",
+            subscription_pk=local.subscription_pk,
+            mm=(
+                f"status {_status_text(local)}; {len(local.payments)} payments, "
+                f"{'one paid' if local.paid else 'none paid'}"
+            ),
+            cause=cause,
+            action=action,
+            extra={"derived": derived},
+        )
+
+
+# Profile.subscription_first_created is set when the first payment's webhook
+# is handled, moments after Stripe's paid_at.
+FIRST_PAYMENT_TOLERANCE = timedelta(days=1)
+
+
+def first_payment_mismatch(ctx):
+    for local in ctx.local:
+        if local.first_paid_at is None:
+            continue
+        if (
+            local.first_subscribed is not None
+            and abs(local.first_subscribed - local.first_paid_at)
+            <= FIRST_PAYMENT_TOLERANCE
+        ):
+            continue
+        yield _finding(
+            "first_payment_mismatch",
+            local,
+            Severity.INFO,
+            "First subscribed date differs from the first payment",
+            subscription_pk=local.subscription_pk,
+            stripe_ref="",
+            mm=(
+                f"first subscribed {_day(local.first_subscribed)}, first payment "
+                f"{_day(local.first_paid_at)}"
+            ),
+            cause=(
+                "Members from before late 2023 have the date their account was "
+                "made. Otherwise an earlier payment was filled in from Stripe."
+            ),
+            action=(
+                "Nothing to do. It shows how far the date the member and other "
+                "apps are shown is from their earliest payment."
+            ),
+        )
+
+
+def open_invoice_not_recorded(ctx):
+    for local, subscription in _tracked(ctx):
+        if subscription is None:
+            continue
+        invoice = subscription.latest_invoice
+        if invoice is None or invoice.status != "open":
+            continue
+        if invoice.finalized_at is not None and invoice.finalized_at > (
+            ctx.now - ctx.settle
+        ):
+            # Its invoice.finalized webhook may still be on its way.
+            continue
+        recorded = next(
+            (p for p in local.payments if p.external_ref == invoice.id), None
+        )
+        if recorded is not None and recorded.state == Payment.State.UNPAID:
+            continue
+        yield _finding(
+            "open_invoice_not_recorded",
+            local,
+            Severity.WARNING,
+            "Open invoice in Stripe, not recorded as unpaid",
+            subscription_pk=local.subscription_pk,
+            payment_pk=recorded.pk if recorded is not None else None,
+            stripe_ref=invoice.id,
+            mm=(
+                f"invoice {invoice.id} not recorded"
+                if recorded is None
+                else f"invoice {invoice.id} recorded as {recorded.state}"
+            ),
+            stripe=f"invoice {invoice.id} open",
+            cause=(
+                "The invoice.finalized webhook was missed, or the endpoint doesn't "
+                "send it."
+            ),
+            action=(
+                "Check that the webhook endpoint sends invoice.finalized. "
+                f"{BACKFILL_HINT}"
+            ),
+        )
+
+
 # Run against the Subscription table while the portal acts on the Profile
-# columns. They compare the table with the columns and with itself, so they
-# read no Stripe data.
+# columns. They compare the table with the columns and with itself, and its
+# payments with the status and with Stripe's open invoices. The Stripe checks
+# of the columns aren't repeated.
 SUBSCRIPTION_TABLE_CHECKS = (
     Check("mirror_mismatch", mirror_mismatch),
     Check("several_live_subscriptions", several_live_subscriptions),
     Check("current_subscription_cancelled", current_subscription_cancelled),
+    Check("payment_without_paid_date", payment_without_paid_date),
+    Check("payment_without_amount", payment_without_amount),
+    Check("overlapping_payments", overlapping_payments),
+    # Whether the mirrored status can be derived from payments: it must find
+    # nothing for every member first.
+    Check("derived_status_mismatch", derived_status_mismatch),
+    Check("first_payment_mismatch", first_payment_mismatch),
+    Check("open_invoice_not_recorded", open_invoice_not_recorded, (SUBSCRIPTIONS,)),
 )
 
 

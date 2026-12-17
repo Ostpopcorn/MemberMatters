@@ -42,6 +42,19 @@ def test_parses_a_subscription_with_its_latest_invoice():
     assert subscription.cancel_at == datetime.fromtimestamp(1_700_000_000, timezone.utc)
     assert subscription.latest_invoice.status == "open"
     assert subscription.latest_invoice.paid_at is None
+    assert subscription.latest_invoice.finalized_at is None
+
+
+def test_reads_when_the_latest_invoice_was_issued():
+    raw = stripe_subscription("sub_1", "cus_1", "price_1", invoice_status="open")
+    raw["latest_invoice"]["status_transitions"]["finalized_at"] = 1_700_000_000
+    data = stripe.Subscription.construct_from(raw, "sk_test")
+
+    subscription = parse_subscription(data)
+
+    assert subscription.latest_invoice.finalized_at == datetime.fromtimestamp(
+        1_700_000_000, timezone.utc
+    )
 
 
 def test_an_unexpanded_invoice_and_customer_object_are_handled():

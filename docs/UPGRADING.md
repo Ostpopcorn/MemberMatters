@@ -103,6 +103,8 @@ docker exec membermatters python3 manage.py backfill_billing_history
 
 Under docker compose, use `docker compose exec mm-webapp` in place of `docker exec membermatters`. It only reads Stripe, at most `BILLING_AUDIT_MAX_RPS` requests a second, and changes nothing for members. It is safe to run again. `--dry-run` counts what it would record and changes nothing, `--member <user ID>` fills in one member, and `--history` also adds each member's ended Stripe subscriptions as history, for one more Stripe request per member.
 
+Until you run it, the [billing integrity check](/docs/POST_INSTALL_STEPS.md#billing-integrity-check) reports each active invoice-billed member as "Payments say pending, the status says active", because no payment of theirs is recorded yet.
+
 ### Check the key the portal signs sign-ins with (django-oidc-provider 0.9)
 
 If other services, such as Moodle or a wiki, let members sign in with their MemberMatters account, the portal signs those sign-ins with an RSA key stored under OpenID Connect Provider → RSA Keys in the Django admin. This release reads those keys with a stricter library. Two kinds of key used to work and now stop every such sign-in until they are removed: a key pasted in the OpenSSH format that `ssh-keygen` writes by default (it starts with `-----BEGIN OPENSSH PRIVATE KEY-----`), and a public key stored next to a working private one.

@@ -10,6 +10,20 @@ from typing import Optional
 
 
 @dataclasses.dataclass(frozen=True)
+class LocalPayment:
+    """One payment recorded for a member's subscription."""
+
+    pk: int
+    external_ref: Optional[str]
+    state: str
+    amount_cents: int
+    currency: str
+    period_start: Optional[datetime] = None
+    period_end: Optional[datetime] = None
+    paid_at: Optional[datetime] = None
+
+
+@dataclasses.dataclass(frozen=True)
 class LocalBilling:
     """One member's subscription as a local source records it.
 
@@ -34,6 +48,18 @@ class LocalBilling:
     subscription_state: Optional[str] = None
     live_subscriptions: int = 0
     mirror: Optional["LocalBilling"] = None
+    # Also set only by the source for the Subscription table: the payments
+    # recorded for the current subscription's Stripe subscription, and when
+    # the member first subscribed, by their Profile and by their earliest
+    # paid payment.
+    payments: tuple = ()
+    first_subscribed: Optional[datetime] = None
+    first_paid_at: Optional[datetime] = None
+
+    @property
+    def paid(self):
+        """Whether any payment for the current subscription has been paid."""
+        return any(payment.state == "paid" for payment in self.payments)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -42,6 +68,7 @@ class StripeInvoice:
     status: Optional[str]
     billing_reason: Optional[str]
     paid_at: Optional[datetime]
+    finalized_at: Optional[datetime] = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -167,8 +194,9 @@ class Finding:
     subject: str
     message: str
     profile_id: Optional[int] = None
-    # The Subscription row it is about, if any.
+    # The Subscription and Payment rows it is about, if any.
     subscription_pk: Optional[int] = None
+    payment_pk: Optional[int] = None
     stripe_ref: str = ""
     # What MemberMatters says and what Stripe says, in a few words each.
     mm: str = ""

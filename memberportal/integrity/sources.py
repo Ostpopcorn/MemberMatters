@@ -7,14 +7,16 @@ for agreeing with them, and with itself. The two swap roles when the portal
 starts acting on the table.
 """
 
+from collections import defaultdict
+
 from django.db.models import Count, Q
 
 from profile.models import Profile
-from subscriptions.models import Subscription
+from subscriptions.models import Payment, Subscription
 from subscriptions.records import has_billing_columns_q
 
 from .checks import CHECKS, SUBSCRIPTION_TABLE_CHECKS
-from .data import LocalBilling
+from .data import LocalBilling, LocalPayment
 from .models import Source
 
 
@@ -59,9 +61,79 @@ class LegacySource:
         return [_from_columns(profile) for profile in profiles.order_by("pk")]
 
 
+class _Payments:
+    """Every payment of the members being checked, read in one query."""
+
+    def __init__(self, profiles):
+        self.by_subscription = defaultdict(list)
+        self.by_stripe_subscription = defaultdict(list)
+        self.first_paid_at = {}
+        rows = (
+            Payment.objects.filter(subscription__payer_id__in=profiles.values("pk"))
+            .order_by("pk")
+            .values_list(
+                "pk",
+                "subscription_id",
+                "subscription__payer_id",
+                "subscription__external_ref",
+                "external_ref",
+                "state",
+                "amount_cents",
+                "currency",
+                "period_start",
+                "period_end",
+                "paid_at",
+            )
+        )
+        for (
+            pk,
+            subscription_id,
+            payer_id,
+            subscription_ref,
+            external_ref,
+            state,
+            amount_cents,
+            currency,
+            period_start,
+            period_end,
+            paid_at,
+        ) in rows:
+            payment = LocalPayment(
+                pk=pk,
+                external_ref=external_ref,
+                state=state,
+                amount_cents=amount_cents,
+                currency=currency,
+                period_start=period_start,
+                period_end=period_end,
+                paid_at=paid_at,
+            )
+            self.by_subscription[subscription_id].append(payment)
+            if subscription_ref:
+                self.by_stripe_subscription[(payer_id, subscription_ref)].append(
+                    payment
+                )
+            if state == Payment.State.PAID and paid_at is not None:
+                first = self.first_paid_at.get(payer_id)
+                self.first_paid_at[payer_id] = (
+                    paid_at if first is None else min(first, paid_at)
+                )
+
+    def of(self, subscription):
+        """The payments for a subscription's Stripe subscription, on whichever
+        of the payer's rows they were recorded."""
+        if subscription.external_ref:
+            return tuple(
+                self.by_stripe_subscription[
+                    (subscription.payer_id, subscription.external_ref)
+                ]
+            )
+        return tuple(self.by_subscription[subscription.pk])
+
+
 class SubscriptionSource:
-    """Each member's current Subscription row, with the Profile columns that
-    mirror it read in the same query."""
+    """Each member's current Subscription row and its payments, with the
+    Profile columns that mirror it read in the same query."""
 
     name = Source.SUBSCRIPTIONS
     checks = SUBSCRIPTION_TABLE_CHECKS
@@ -84,14 +156,20 @@ class SubscriptionSource:
             .values_list("payer", "total")
         )
 
+        payments = _Payments(profiles)
+
         return [
-            self._local(profile, live.get(profile.pk, 0))
+            self._local(profile, live.get(profile.pk, 0), payments)
             for profile in profiles.order_by("pk")
         ]
 
-    def _local(self, profile, live_subscriptions):
+    def _local(self, profile, live_subscriptions, payments):
         current = profile.current_subscription
         mirror = _from_columns(profile)
+        first = dict(
+            first_subscribed=profile.subscription_first_created,
+            first_paid_at=payments.first_paid_at.get(profile.pk),
+        )
         if current is None:
             return LocalBilling(
                 profile_id=profile.pk,
@@ -105,6 +183,7 @@ class SubscriptionSource:
                 state_locked=profile.state_locked,
                 live_subscriptions=live_subscriptions,
                 mirror=mirror,
+                **first,
             )
         return LocalBilling(
             profile_id=profile.pk,
@@ -120,6 +199,8 @@ class SubscriptionSource:
             subscription_state=current.state,
             live_subscriptions=live_subscriptions,
             mirror=mirror,
+            payments=payments.of(current),
+            **first,
         )
 
 

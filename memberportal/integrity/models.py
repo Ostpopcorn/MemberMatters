@@ -118,7 +118,15 @@ class IntegrityIssue(models.Model):
         blank=True,
         related_name="integrity_issues",
     )
-    # The Stripe object the issue is about: a subscription, price or endpoint.
+    payment = models.ForeignKey(
+        "subscriptions.Payment",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="integrity_issues",
+    )
+    # The Stripe object the issue is about: a subscription, invoice, price or
+    # endpoint.
     stripe_ref = models.CharField(max_length=255, blank=True)
     # A one-line summary written for an admin, e.g. "Cancelled in Stripe,
     # still active here".
