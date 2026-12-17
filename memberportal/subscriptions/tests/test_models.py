@@ -1,4 +1,5 @@
-"""The Subscription table and the Profile's pointer at the current row.
+"""The Subscription and Payment tables, and the Profile's pointer at the
+current subscription.
 
 The pointer is a one-to-one rather than a flag on the row because MySQL has no
 partial unique index: "at most one current subscription per member, and no
@@ -11,7 +12,7 @@ from django.db import IntegrityError, transaction
 from django.db.models import ProtectedError
 
 from profile.models import Profile
-from subscriptions.models import Subscription
+from subscriptions.models import Payment, Subscription
 from tests.factories import PaymentPlanFactory, ProfileFactory
 
 pytestmark = pytest.mark.django_db
@@ -98,3 +99,50 @@ class TestCurrentSubscription:
         row.delete()
 
         assert Profile.objects.get(pk=member.pk).current_subscription is None
+
+
+def payment(subscription, **fields):
+    fields.setdefault("state", Payment.State.UNPAID)
+    fields.setdefault("amount_cents", 5000)
+    fields.setdefault("currency", "sek")
+    return Payment.objects.create(subscription=subscription, **fields)
+
+
+class TestPayment:
+    def test_a_subscription_can_have_several(self):
+        row = subscription(ProfileFactory())
+        payment(row, external_ref="in_1")
+        payment(row, external_ref="in_2")
+
+        assert row.payments.count() == 2
+
+    def test_an_invoice_is_recorded_once(self):
+        row = subscription(ProfileFactory())
+        payment(row, external_ref="in_1")
+
+        with pytest.raises(IntegrityError), transaction.atomic():
+            payment(row, external_ref="in_1")
+
+    def test_payments_without_a_provider_id_are_not_limited(self):
+        row = subscription(ProfileFactory())
+        payment(row, external_ref=None, method="cash")
+        payment(row, external_ref=None, method="cash")
+
+        assert row.payments.count() == 2
+
+    def test_deleting_the_payer_deletes_their_payments(self):
+        member = ProfileFactory()
+        payment(subscription(member))
+
+        member.user.delete()
+
+        assert not Payment.objects.exists()
+
+    def test_deleting_the_admin_who_recorded_it_keeps_the_payment(self):
+        admin = ProfileFactory().user
+        recorded = payment(subscription(ProfileFactory()), recorded_by=admin)
+
+        admin.delete()
+
+        recorded.refresh_from_db()
+        assert recorded.recorded_by is None

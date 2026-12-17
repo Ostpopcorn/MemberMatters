@@ -8,8 +8,13 @@ cancelled, as history.
 The Profile columns `stripe_subscription_id`, `subscription_status` and
 `membership_plan` stay, as a mirror of the member's current subscription that
 every existing reader keeps using. Only records.py writes either side.
+
+A Payment is one amount a subscription asks for: for Stripe, one invoice. The
+subscription tracks what the member signed up for; its payments track the
+money. Only payments.py writes them.
 """
 
+from django.conf import settings
 from django.db import models
 from django.utils import timezone
 
@@ -73,3 +78,76 @@ class Subscription(models.Model):
     @property
     def is_live(self):
         return self.state != self.State.CANCELLED
+
+
+class Payment(models.Model):
+    class State(models.TextChoices):
+        # Asked for, not yet paid.
+        UNPAID = "unpaid", "Unpaid"
+        # Money on its way, such as a bank debit not yet confirmed.
+        PENDING = "pending", "Pending"
+        PAID = "paid", "Paid"
+        # Cancelled before it was paid.
+        VOID = "void", "Void"
+
+    # Final: a payment in one of these states never changes state again.
+    FINAL_STATES = (State.PAID, State.VOID)
+
+    class Provider(models.TextChoices):
+        STRIPE = "stripe", "Stripe"
+
+    id = models.AutoField(primary_key=True)
+    # Deleted with the subscription, as the subscription is with its payer.
+    # Stripe keeps its own record of every invoice.
+    subscription = models.ForeignKey(
+        Subscription, on_delete=models.CASCADE, related_name="payments"
+    )
+    state = models.CharField(max_length=10, choices=State.choices)
+    # What was asked for or paid, copied when the payment is recorded, so a
+    # later change to the plan's price leaves it alone. Whole cents.
+    amount_cents = models.IntegerField()
+    currency = models.CharField(max_length=3)
+    # The time the payment pays for. Unknown when the provider doesn't say.
+    period_start = models.DateTimeField(null=True, blank=True)
+    period_end = models.DateTimeField(null=True, blank=True)
+    due_date = models.DateTimeField(null=True, blank=True)
+    paid_at = models.DateTimeField(null=True, blank=True)
+    # Can differ from the subscription's, for a payment made some other way.
+    provider = models.CharField(
+        max_length=20, choices=Provider.choices, default=Provider.STRIPE
+    )
+    # The provider's id for this payment: for Stripe, the invoice id.
+    external_ref = models.CharField(max_length=100, null=True, blank=True)
+    # How a payment recorded by hand was made, such as bank_transfer or cash.
+    method = models.CharField(max_length=30, blank=True)
+    # The admin who recorded a payment by hand.
+    recorded_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="+",
+    )
+    last_reminder_at = models.DateTimeField(null=True, blank=True)
+    reminder_count = models.PositiveIntegerField(default=0)
+    created = models.DateTimeField(default=timezone.now, editable=False)
+    modified = models.DateTimeField(auto_now=True)
+    # Bumped on every write, so a change can be told from a re-read.
+    version = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        ordering = ["-created", "-id"]
+        constraints = [
+            # One row per invoice. Payments without a provider id, such as
+            # cash recorded by hand, aren't limited: every supported database
+            # lets a unique constraint hold several nulls.
+            models.UniqueConstraint(
+                fields=["provider", "external_ref"],
+                name="payment_unique_external_ref",
+            )
+        ]
+
+    def __str__(self):
+        return (
+            f"Payment {self.pk} of subscription {self.subscription_id} ({self.state})"
+        )

@@ -1,4 +1,4 @@
-"""The Django admin: subscriptions are shown read-only, and an admin's edit of a
+"""The Django admin: subscriptions and payments are shown read-only, and an admin's edit of a
 member's billing columns brings their subscription rows along."""
 
 from types import SimpleNamespace
@@ -9,7 +9,7 @@ from django.urls import reverse
 
 from profile.admin import ProfileAdmin
 from profile.models import Profile
-from subscriptions.models import Subscription
+from subscriptions.models import Payment, Subscription
 from tests.factories import PaymentPlanFactory, ProfileFactory
 
 pytestmark = pytest.mark.django_db
@@ -46,6 +46,38 @@ def test_a_subscription_cannot_be_changed(client, superuser, member):
 
     subscription.refresh_from_db()
     assert subscription.state == Subscription.State.ACTIVE
+
+
+def test_the_subscription_page_lists_its_payments(client, superuser, member):
+    subscription = member.subscriptions.get()
+    Payment.objects.create(
+        subscription=subscription,
+        state=Payment.State.PAID,
+        amount_cents=5000,
+        currency="sek",
+        external_ref="in_1",
+    )
+    url = reverse("admin:subscriptions_subscription_change", args=[subscription.pk])
+
+    response = client.get(url)
+
+    assert response.status_code == 200
+    assert b"in_1" in response.content
+
+
+def test_the_payment_list_renders(client, superuser, member):
+    Payment.objects.create(
+        subscription=member.subscriptions.get(),
+        state=Payment.State.UNPAID,
+        amount_cents=5000,
+        currency="sek",
+        external_ref="in_1",
+    )
+
+    response = client.get(reverse("admin:subscriptions_payment_changelist"))
+
+    assert response.status_code == 200
+    assert b"in_1" in response.content
 
 
 def test_the_profile_page_lists_the_subscriptions(client, superuser, member):
