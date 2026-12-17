@@ -17,6 +17,7 @@ Each rule is either **implemented**, and the code and tests match it, or
 | Subscription | One `Subscription` row: one member paying for one plan, from start to end. A row is never reused: a member who comes back gets a new one (D1). |
 | Payer | The member a subscription bills. `Profile.current_subscription` is the subscription this member pays for, not the one that gives them access (D2). |
 | Current subscription | The subscription `Profile.current_subscription` points at. A member has at most one. |
+| Payment | One `Payment` row: one Stripe invoice for a subscription, `unpaid`, `paid` or `void` (D16). |
 | Live | `active` or `cancelling`. |
 | Access | `Profile.state`. It is separate from the subscription's state: a live subscription does not grant access by itself (see [Access](#access)). |
 | Lock | `Profile.state_locked`: an admin's decision that outranks billing. |
@@ -35,8 +36,10 @@ subscription is live: it is in a grace period for the first payment (D12). The
 member gets access once it is paid. If Stripe ends it unpaid, the signup lapses.
 *Implemented.*
 
-`Subscription.legacy_status` keeps the column's four values, `pending` included,
-until phase 1b derives the status from payments.
+`Subscription.legacy_status` keeps the column's four values, `pending` included.
+The status can also be derived from the subscription's state and payments (see
+[Payments](#payments)); once the two have agreed for two weeks, the mirror writes
+the derived status and `legacy_status` is dropped (D19).
 
 ## Transitions
 
@@ -80,10 +83,12 @@ Rules about the table:
   ended, the member signs up again. *Implemented.*
 - **A member may resume a cancellation made by an admin** (D11). An admin who wants
   to stop that locks the member. *Implemented.*
-- **Stripe events about a subscription other than the member's current one are
-  ignored**, except a paid subscription invoice, which admins are told about.
-  *Implemented.* Phase 1b changes this: webhooks act on the subscription the event
-  names.
+- **A webhook acts on the subscription the event names** (D18), found among the
+  payer's subscriptions by its Stripe ID. Only the current subscription changes
+  state. An invoice event for one of the payer's earlier subscriptions records its
+  payment there and changes nothing else. A paid subscription invoice for any
+  subscription that is not current is also reported to admins. Before the webhook
+  reads the rows, the member's billing columns are adopted (D4). *Implemented.*
 
 ## Stripe calls
 
@@ -99,6 +104,49 @@ Rules about the table:
 
 While Stripe runs the clock, Stripe decides when a period ends and when a
 `cancelling` subscription ends; MemberMatters follows its webhooks.
+
+`manage.py backfill_billing_history` reads Stripe and never writes to it (D20).
+
+## Payments
+
+A `Payment` is one Stripe invoice, recorded on the subscription it belongs to
+(D16). Only `subscriptions/payments.py` writes payments. Recording one changes no
+subscription and no Profile column. *Implemented.*
+
+| Stripe reports | The payment |
+| --- | --- |
+| `invoice.finalized` | Recorded `unpaid`, with the amount due, the period its lines pay for and its due date. |
+| `invoice.paid` | `paid`, with the amount paid and when. Recorded for a locked member too: the lock holds their state, not the record of their money. |
+| `invoice.payment_failed` | Stays `unpaid`. |
+| `invoice.voided` | `void`. |
+| A draft invoice | Not recorded. |
+| An uncollectible invoice | `unpaid`: it is still owed, and Stripe still takes payment for it. |
+
+Rules about payments:
+
+- **`paid` and `void` are final.** A report of another state, such as an older
+  event delivered late, leaves the state, the amount and the payment date as they
+  are. A replayed report changes nothing. *Implemented.*
+- **A payment stays with the subscription it was first recorded on.** When several
+  of a payer's subscriptions share one Stripe subscription (D9), an invoice belongs
+  to the one that was current when it was raised; a payment that makes a new row
+  replace a cancelled one belongs to the new row. *Implemented.*
+- **Amounts are copied, in whole cents.** A later change to a plan's price leaves
+  past payments alone. *Implemented.*
+- **The status follows from the state and the payments** (D19). `inactive` for a
+  cancelled subscription, `cancelling` for a cancelling one, and for an active one
+  `pending` if it is billed by invoice and no payment for its Stripe subscription
+  has been paid, otherwise `active`. *Checked nightly;* the mirror writes it once
+  the check has found nothing for two weeks.
+- **Payments and dates from before payments were recorded are filled in from
+  Stripe** by `manage.py backfill_billing_history`, which adds only what the rows
+  lack (D20). With `--history`, it also adds the payer's ended Stripe subscriptions
+  as cancelled rows. *Implemented.*
+
+A subscription's dates: `started_at` is set when it starts, or by the backfill.
+`cancel_at` is when a `cancelling` subscription ends, set by the backfill and
+cleared when the subscription is resumed or paid for. `cancelled_at` is when it
+ended.
 
 ## Access
 
@@ -131,6 +179,13 @@ Each rule names the billing check finding that reports a break of it.
 | A `cancelled` subscription never becomes live again (D1). | None |
 | A subscription never changes its payer or its Stripe ID. | None; only the writer changes rows |
 | Only `subscriptions/records.py` writes subscriptions and the three Profile columns. An edit of the columns in the Django admin is brought into the rows. | None |
+| A Stripe invoice is recorded as one payment, by `subscriptions/payments.py` only. | None; a unique constraint on the invoice ID |
+| A `paid` or `void` payment never changes state (D16). | None |
+| A paid payment has a payment date and an amount. | `payment_without_paid_date`, `payment_without_amount` (warning) |
+| A subscription's payments don't pay for the same time twice. | `overlapping_payments` (warning) |
+| Stripe's open invoice for a subscription is recorded as an unpaid payment. | `open_invoice_not_recorded` (warning) |
+| The status derived from the state and the payments is the recorded status (D19). | `derived_status_mismatch` (critical) |
+| `Profile.subscription_first_created` is the date of the member's earliest paid payment. | `first_payment_mismatch` (info) |
 
 ## Known differences
 
@@ -139,6 +194,7 @@ Decided rules the current code does not follow yet.
 | Rule | Current code | Lands in |
 | --- | --- | --- |
 | D13: "Become a member again" | Shows the plan picker without that wording | Before phase 2 |
+| D19: the mirror writes the status derived from payments, and `legacy_status` is dropped | The mirror copies `legacy_status` | Phase 1b, once `derived_status_mismatch` has found nothing for two weeks |
 
 ## Out of scope
 

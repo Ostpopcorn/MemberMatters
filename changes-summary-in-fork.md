@@ -50,6 +50,17 @@
   subscription is refused when the columns lack its ID, and a payment or cancel
   for a subscription the columns say has ended starts a new row instead of
   reopening the old one. The design is in `docs/design/subscriptions/`.
+- Each Stripe invoice is recorded as a `Payment` on the subscription it belongs
+  to, from four invoice webhooks; `invoice.finalized` and `invoice.voided` are new
+  and need adding to the Stripe endpoint. Webhooks find the subscription an event
+  names among the member's rows by its Stripe ID. Payments show read-only in the
+  Django admin.
+- `manage.py backfill_billing_history` fills in payments and subscription dates
+  from before, read from Stripe at the billing check's rate limit; `--history`
+  also adds ended Stripe subscriptions as history.
+- The billing integrity check reports payments that look wrong or disagree with
+  Stripe's open invoices, and members whose status the payments don't explain.
+  Once that finds nothing for two weeks, the status will be derived from payments.
 
 ## Membership signup & lifecycle rework
 

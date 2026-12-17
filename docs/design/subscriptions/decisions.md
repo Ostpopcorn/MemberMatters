@@ -118,6 +118,61 @@ reports each one. An admin decides each case, because Stripe may still be chargi
 that member. Correcting one rewrites column values, which D5 allows only as an
 explicit data fix.
 
+## Payments
+
+**D16. A payment is one Stripe invoice, written by one writer.** Only
+`subscriptions/payments.py` writes `Payment` rows, one per invoice, from what Stripe
+reports about it. A report that is replayed changes nothing, and `paid` and `void`
+are final: a report of another state leaves them, and the amount and date they
+were paid with, as they are. Recording a payment changes no subscription and no
+Profile column.
+
+Reason: webhooks arrive late, out of order and more than once, and the backfill
+reads the same invoices again. A final state that an older event could undo would
+make the record depend on delivery order.
+
+**D17. Payments are deleted with their subscription, and so with their payer.**
+Reason: subscription rows are deleted with their payer, as the Profile columns
+were before them, and Stripe keeps every invoice. While Stripe holds every payment,
+deleting a member loses nothing that only MemberMatters recorded. Payments that
+only MemberMatters records, such as cash or bank transfers recorded by hand after
+phase 4, need a retention rule first, and this decision is made again then.
+
+**D18. A webhook acts on the subscription the event names.** The Stripe customer
+only identifies the payer; the event's subscription ID picks out which of the
+payer's subscriptions it is about. Only the current subscription changes state, as
+before. An invoice event for one of the payer's earlier subscriptions records its
+payment there, such as an invoice voided after its subscription was deleted. A paid
+subscription invoice for any subscription that is not current is still reported to
+admins. Lands in phase 1b: it adds payment rows and leaves the columns as before
+(D5).
+
+**D19. The mirrored status is derived from the subscription and its payments once
+the two have agreed for two weeks.** The derived status is `inactive` for a
+cancelled subscription and `cancelling` for a cancelling one. An active
+subscription is `pending` if it is billed by invoice and no payment for its Stripe
+subscription has been paid, and `active` otherwise: a card is charged when the
+subscription is created, and Stripe ends a subscription that is never paid. The
+billing check's `derived_status_mismatch` compares the derived status with
+`legacy_status` every night. Once it has found nothing for two weeks of complete
+runs, the mirror writes the derived status, and `legacy_status` is kept one release
+more, for rollback, before it is dropped.
+
+Reason: this is the one change in phase 1 to how the columns' values are worked
+out. The gate gives evidence that it changes none of them.
+
+**D20. The backfill only adds what the rows lack.** `manage.py
+backfill_billing_history` records each invoice of each Stripe subscription a row
+names, and sets dates a row lacks: when it started, when a `cancelling` one ends and
+when a cancelled one ended. With `--history`, it adds the payer's ended Stripe
+subscriptions that no row names, as cancelled rows. It never changes a state, the
+current subscription or a Profile column, and reads Stripe only through the billing
+check's rate-limited reader.
+
+Reason: dates and history are data the columns never held, which D5 allows at any
+time. A backfill that also changed state would be a data fix, which needs an
+admin's decision (D14).
+
 ## MemberMatters' own clock
 
 **D15. On MemberMatters' own clock, resuming is a local change.** It moves the subscription
