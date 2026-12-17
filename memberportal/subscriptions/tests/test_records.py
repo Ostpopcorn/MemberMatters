@@ -2,6 +2,9 @@
 code before the Subscription table did, None versus "" included, and the rows
 saying the same. Each change is refused unless the transition table allows it."""
 
+from datetime import datetime
+from datetime import timezone as dt_timezone
+
 import pytest
 
 from profile.models import Profile
@@ -123,6 +126,72 @@ class TestStatusChanges:
             records.mark_active(locked(member), Event.RESUME)
 
         assert columns(member) == before
+
+
+def current_row(member):
+    records.adopt_profile_columns(member)
+    return member.current_subscription
+
+
+class TestDates:
+    def test_resuming_clears_the_end_date(self):
+        member = locked(subscribed("cancelling"))
+        records.set_dates(
+            current_row(member), cancel_at=datetime(2026, 5, 1, tzinfo=dt_timezone.utc)
+        )
+
+        resumed = records.mark_active(member, Event.RESUME)
+
+        assert resumed.cancel_at is None
+
+    def test_set_dates_changes_only_dates(self):
+        member = locked(subscribed("active"))
+        row = current_row(member)
+        before = columns(member), row.state, row.version
+        start = datetime(2025, 1, 1, tzinfo=dt_timezone.utc)
+
+        assert records.set_dates(row, started_at=start) is True
+
+        row.refresh_from_db()
+        assert row.started_at == start
+        assert (columns(member), row.state, row.version) == (
+            before[0],
+            before[1],
+            before[2] + 1,
+        )
+
+    def test_set_dates_without_a_change_writes_nothing(self):
+        row = current_row(locked(subscribed("active")))
+
+        assert records.set_dates(row, started_at=row.started_at) is False
+
+    def test_set_dates_takes_only_dates(self):
+        row = current_row(locked(subscribed("active")))
+
+        with pytest.raises(TypeError):
+            records.set_dates(row, state=Subscription.State.CANCELLED)
+
+
+class TestAddEnded:
+    def test_adds_a_cancelled_row_and_leaves_the_current_one(self):
+        member = locked(subscribed("active"))
+        current = current_row(member)
+        ended_at = datetime(2024, 6, 1, tzinfo=dt_timezone.utc)
+
+        ended = records.add_ended(
+            member,
+            external_ref="sub_old",
+            plan=None,
+            billing_method="card",
+            started_at=datetime(2023, 6, 1, tzinfo=dt_timezone.utc),
+            cancelled_at=ended_at,
+        )
+
+        assert ended.state == Subscription.State.CANCELLED
+        assert ended.legacy_status == "inactive"
+        assert ended.cancelled_at == ended_at
+        assert Profile.objects.get(pk=member.pk).current_subscription == current
+        assert columns(member)[1:] == ("sub_1", "active")
 
 
 class TestACancelledSubscriptionIsNeverRevived:

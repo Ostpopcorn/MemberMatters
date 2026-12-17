@@ -43,6 +43,10 @@ STATE_FOR_STATUS = {
 
 MIRRORED_FIELDS = ("membership_plan", "stripe_subscription_id", "subscription_status")
 
+# Dates a provider knows about a subscription, which the Profile columns never
+# held. set_dates() writes them.
+DATE_FIELDS = ("started_at", "cancel_at", "cancelled_at")
+
 
 def mirror_values(subscription):
     """The mirrored columns, by attribute name, while `subscription` is current."""
@@ -211,6 +215,9 @@ def _change_status(profile, event, outcome, status, now):
         )
         profile.current_subscription = current
     _set_status(current, status)
+    if current.state == Subscription.State.ACTIVE:
+        # Resumed, or paid for: no longer set to end.
+        current.cancel_at = None
     _save(current)
     sync_profile_mirror(profile)
     return current
@@ -235,3 +242,42 @@ def end(profile, event, now=None):
     profile.current_subscription = None
     sync_profile_mirror(profile)
     return ended
+
+
+def set_dates(subscription, **dates):
+    """Record dates the provider knows about a subscription: any of
+    DATE_FIELDS. Changes no state, no pointer and no Profile column. Returns
+    whether anything changed.
+    """
+    unknown = set(dates) - set(DATE_FIELDS)
+    if unknown:
+        raise TypeError(f"Not a subscription date: {', '.join(sorted(unknown))}")
+    changed = {
+        field: value
+        for field, value in dates.items()
+        if getattr(subscription, field) != value
+    }
+    if not changed:
+        return False
+    for field, value in changed.items():
+        setattr(subscription, field, value)
+    _save(subscription)
+    return True
+
+
+def add_ended(payer, *, external_ref, plan, billing_method, started_at, cancelled_at):
+    """Record, as history, a subscription that ended before MemberMatters kept
+    a row for it. It is cancelled and never becomes current, so the member's
+    current subscription and Profile columns are left alone.
+    """
+    subscription = Subscription(
+        payer=payer,
+        plan=plan,
+        external_ref=external_ref,
+        billing_method=billing_method,
+        started_at=started_at,
+        cancelled_at=cancelled_at,
+    )
+    _set_status(subscription, "inactive")
+    _save(subscription)
+    return subscription
