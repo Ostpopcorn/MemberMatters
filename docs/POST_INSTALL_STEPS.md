@@ -210,7 +210,7 @@ You cannot currently enable specific events, you either get "all or nothing".
 ### "Stripe Integration"
   * "STRIPE_PUBLISHABLE_KEY" - the publishable Stripe key.
   * "STRIPE_SECRET_KEY" - the secret Stripe key. You should create a restricted key - see info below on what permissions you need.
-  * "STRIPE_WEBHOOK_SECRET" - the webhook secret to authenticate webhook requests are really from Stripe. Point the Stripe webhook endpoint at `/api/billing/stripe-webhook/` and select these events: `invoice.paid`, `invoice.payment_failed`, `customer.subscription.updated` and `customer.subscription.deleted`.
+  * "STRIPE_WEBHOOK_SECRET" - the webhook secret to authenticate webhook requests are really from Stripe. Point the Stripe webhook endpoint at `/api/billing/stripe-webhook/` and select these events: `invoice.finalized`, `invoice.paid`, `invoice.payment_failed`, `invoice.voided`, `customer.subscription.updated` and `customer.subscription.deleted`.
   * "ENABLE_STRIPE_MEMBERSHIP_PAYMENTS" - enable the "Membership Plan" menu page on the front end so members can sign up with the Stripe billing integration. NOTE: make sure you configure these first from the "Admin Tools" > "Membership Plans" page.
   * "ENABLE_NEW_SUBSCRIPTIONS" - allow members without an existing subscription to start a new one. When `False`, `POST /api/billing/signup/<plan>/` returns 503 and the membership-plan page shows a "new subscriptions closed" banner. **Renewals (Stripe `invoice.paid` webhook), pending invoices being paid, and `PaymentPlanResume` for cancelling members are NOT affected** — existing members keep working normally. Use this for capacity freezes / scheduled outages without breaking renewals. Defaults to `True`.
   * "STRIPE_MEMBERBUCKS_TOPUP_OPTIONS" - the options a member can see when on the MemberBucks top up page (in cents).
@@ -241,7 +241,9 @@ Without the last two, the billing integrity check skips those two checks and run
 When `ENABLE_INVOICE_BILLING` is on, members can choose to receive a Stripe invoice by email instead of paying with a card at signup. Their membership is created in a `pending` state and is only activated once the invoice is paid — either by the member (via Stripe's hosted invoice page) or by an admin out-of-band (via the "Pending Invoices" admin screen, which calls Stripe's `paid_out_of_band` flow). The same screen lists each renewal invoice for invoice-billed members who are already active, so a renewal paid by bank transfer or cash is recorded the same way.
 
 Invoice billing relies on these Stripe webhook events:
+* `invoice.finalized` → MemberMatters records the invoice as a payment the member owes.
 * `invoice.paid` → MemberMatters activates the member, or records their renewal.
+* `invoice.voided` → MemberMatters records that the invoice no longer needs paying.
 * `customer.subscription.updated` → when an invoice is still unpaid at its due date, Stripe marks the subscription `past_due` and MemberMatters emails the member a reminder. The reminder says that a bank transfer or cash payment may not have been registered yet, and asks the member to make sure they have paid. No Stripe Automation is needed.
 * `customer.subscription.deleted` → MemberMatters marks the member `inactive` and clears the subscription.
 
@@ -262,7 +264,7 @@ It runs when `ENABLE_STRIPE_MEMBERSHIP_PAYMENTS` and `BILLING_AUDIT_ENABLED` are
 * subscriptions that ended, were cancelled or changed in Stripe without MemberMatters hearing about it, usually because a webhook was missed;
 * live subscriptions in Stripe that no member tracks, which may bill someone twice or for nothing;
 * plans whose Stripe price is missing, archived or differs from the plan;
-* a webhook endpoint for this site that is missing, disabled or lacks one of the four events listed under `STRIPE_WEBHOOK_SECRET`, and billing events Stripe couldn't deliver in the last 7 days;
+* a webhook endpoint for this site that is missing, disabled or lacks one of the six events listed under `STRIPE_WEBHOOK_SECRET`, and billing events Stripe couldn't deliver in the last 7 days;
 * members whose row in the subscription table disagrees with the billing fields on their profile, which should only happen after going back to an older version (see [Upgrading](/docs/UPGRADING.md)).
 
 Each issue shows what MemberMatters and Stripe each say, the likely cause and what to do next. A member's issues also show on their Billing tab, with a button to re-check just that member.

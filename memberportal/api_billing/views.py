@@ -17,6 +17,7 @@ from .webhook_handlers import (
     EventScope,
     WebhookContext,
     classify_event_scope,
+    handle_invoice_history,
     handle_orphan_invoice_paid,
     named_subscription,
 )
@@ -1408,12 +1409,14 @@ class StripeWebhook(StripeAPIView):
                 previous_attributes=previous_attributes,
             )
 
-            # An orphaned payment takes no state action, so unlike an
-            # out-of-scope event there is nothing to fix and redeliver — it
-            # passes through dedup so retries produce one alert, not one per
-            # delivery.
+            # An orphaned payment, or an invoice of an earlier subscription,
+            # takes no state action, so unlike an out-of-scope event there is
+            # nothing to fix and redeliver. Each passes through dedup so
+            # retries produce one alert, not one per delivery.
             if scope is EventScope.ORPHAN_PAID:
                 handle_orphan_invoice_paid(context)
+            elif scope is EventScope.HISTORY:
+                handle_invoice_history(context)
             else:
                 handler(context)
 

@@ -1227,8 +1227,10 @@ class TestHandlerRegistry:
         # assertion exists to fail when HANDLERS grows, forcing a look at the
         # classifier.
         assert set(HANDLERS) == {
+            "invoice.finalized",
             "invoice.paid",
             "invoice.payment_failed",
+            "invoice.voided",
             "customer.subscription.updated",
             "customer.subscription.deleted",
         }

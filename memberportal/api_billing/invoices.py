@@ -1,0 +1,68 @@
+"""Stripe invoices as the payments MemberMatters records.
+
+A Stripe invoice is one Payment. Webhooks and the backfill both read invoices
+through reported_payment(), so a payment looks the same however it arrived.
+"""
+
+from membermatters.dates import from_unix
+from subscriptions.models import Payment
+from subscriptions.payments import ReportedPayment
+
+# A draft invoice asks for nothing yet, so it isn't recorded. An uncollectible
+# one is still owed, and Stripe still takes payment for it.
+STATE_FOR_STATUS = {
+    "open": Payment.State.UNPAID,
+    "uncollectible": Payment.State.UNPAID,
+    "paid": Payment.State.PAID,
+    "void": Payment.State.VOID,
+}
+
+
+def _period(invoice):
+    """The time the invoice's lines pay for.
+
+    The invoice's own period_start and period_end describe the period before
+    it, for usage billing, so the lines are read instead.
+    """
+    lines = (invoice.get("lines") or {}).get("data") or []
+    periods = [line.get("period") or {} for line in lines]
+    starts = [period["start"] for period in periods if period.get("start")]
+    ends = [period["end"] for period in periods if period.get("end")]
+    return (
+        from_unix(min(starts)) if starts else None,
+        from_unix(max(ends)) if ends else None,
+    )
+
+
+def reported_payment(invoice, paid_at=None):
+    """The payment a Stripe invoice records, or None for a draft.
+
+    `paid_at` stands in for the moment of payment when the invoice doesn't
+    carry one, as a webhook announcing the payment does.
+    """
+    state = STATE_FOR_STATUS.get(invoice.get("status"))
+    if state is None or not invoice.get("id"):
+        return None
+
+    if state == Payment.State.PAID:
+        amount = invoice.get("amount_paid")
+        transitions = invoice.get("status_transitions") or {}
+        paid_at = from_unix(transitions.get("paid_at")) or paid_at
+    else:
+        amount = invoice.get("amount_due")
+        paid_at = None
+    if amount is None:
+        amount = invoice.get("total") or 0
+
+    period_start, period_end = _period(invoice)
+    return ReportedPayment(
+        external_ref=invoice["id"],
+        state=state,
+        amount_cents=int(amount),
+        currency=invoice.get("currency") or "",
+        created=from_unix(invoice.get("created")),
+        period_start=period_start,
+        period_end=period_end,
+        due_date=from_unix(invoice.get("due_date")),
+        paid_at=paid_at,
+    )

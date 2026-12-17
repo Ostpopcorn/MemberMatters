@@ -89,6 +89,10 @@ docker exec membermatters python3 manage.py adopt_billing_columns
 
 Under docker compose, use `docker compose exec mm-webapp` in place of `docker exec membermatters`. `--dry-run` counts the members it would change and changes nothing. Until you run it, the [billing integrity check](/docs/POST_INSTALL_STEPS.md#billing-integrity-check) reports each such member as "Subscription table disagrees with the billing columns".
 
+### Add two events to the Stripe webhook endpoint
+
+Each member's payments are now recorded too, one for every Stripe invoice. MemberMatters hears about an invoice being issued and being voided through two webhook events it didn't use before. Add `invoice.finalized` and `invoice.voided` to your endpoint in the Stripe dashboard under Developers → Webhooks; the full list is under `STRIPE_WEBHOOK_SECRET` in [Post install steps](/docs/POST_INSTALL_STEPS.md). Until you do, the [billing integrity check](/docs/POST_INSTALL_STEPS.md#billing-integrity-check) reports the endpoint as missing events. Payments and renewals keep working either way.
+
 ### Check the key the portal signs sign-ins with (django-oidc-provider 0.9)
 
 If other services, such as Moodle or a wiki, let members sign in with their MemberMatters account, the portal signs those sign-ins with an RSA key stored under OpenID Connect Provider → RSA Keys in the Django admin. This release reads those keys with a stricter library. Two kinds of key used to work and now stop every such sign-in until they are removed: a key pasted in the OpenSSH format that `ssh-keygen` writes by default (it starts with `-----BEGIN OPENSSH PRIVATE KEY-----`), and a public key stored next to a working private one.

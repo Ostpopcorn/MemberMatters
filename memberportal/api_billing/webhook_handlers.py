@@ -26,6 +26,7 @@ from services.emails import send_email_to_admin
 from subscriptions import payments, records, transitions
 from subscriptions.transitions import Event, Outcome
 
+from .invoices import reported_payment
 from .stripe_utils import (
     format_invoice_amount,
     format_invoice_due_date,
@@ -48,8 +49,15 @@ class LockedMemberPaid(Exception):
 
 
 class EventScope(enum.Enum):
+    # About the member's current subscription: the handler runs.
     IN_SCOPE = "in_scope"
+    # A paid subscription invoice for any other subscription: an admin is
+    # told, and the payment recorded if the subscription is one of theirs.
     ORPHAN_PAID = "orphan_paid"
+    # Another invoice event for one of the member's earlier subscriptions,
+    # such as an invoice voided after its subscription ended: only the
+    # payment is recorded.
+    HISTORY = "history"
     IGNORE = "ignore"
 
 
@@ -136,8 +144,31 @@ def classify_event_scope(event_type, data, profile, subscription):
             and is_subscription_invoice(data)
         ):
             return EventScope.ORPHAN_PAID
+        if subscription is not None:
+            return EventScope.HISTORY
         return EventScope.IGNORE
     return EventScope.IN_SCOPE
+
+
+def record_payment(ctx, paid_at=None):
+    """Record what an invoice event says about its payment, on the member's
+    subscription the invoice belongs to. Changes no subscription and no
+    Profile column.
+
+    Looked up again rather than taken from the event's scope, because the
+    handler may have replaced the subscription with a new row for the same
+    Stripe subscription (D9); the payment belongs to the new one.
+    """
+    subscription = named_subscription(ctx.event_type, ctx.data, ctx.profile)
+    reported = reported_payment(ctx.data, paid_at=paid_at)
+    if subscription is None or reported is None:
+        return None
+    return payments.record(subscription, reported)
+
+
+def handle_invoice_history(ctx):
+    """Record an invoice of one of the member's earlier subscriptions."""
+    record_payment(ctx)
 
 
 def handle_orphan_invoice_paid(ctx):
@@ -160,6 +191,7 @@ def handle_orphan_invoice_paid(ctx):
         f"the portal no longer tracks (invoice {invoice_id}). No state change.",
         "stripe",
     )
+    record_payment(ctx, paid_at=timezone.now())
 
     full_name = profile.get_full_name()
     user_email = profile.user.email
@@ -222,6 +254,10 @@ def handle_invoice_paid(ctx):
     # afterwards, and that must not read as renewing.
     if not holding and transitions.decide(profile, Event.PAYMENT) is Outcome.TO_ACTIVE:
         records.mark_active(profile, Event.PAYMENT)
+
+    # Recorded for a locked member too: the lock holds their state, and the
+    # money has arrived all the same.
+    record_payment(ctx, paid_at=timezone.now())
 
     if holding:
         with translation.override(ADMIN_EMAIL_LANGUAGE):
@@ -520,6 +556,7 @@ def handle_invoice_payment_failed(ctx):
     profile = ctx.profile
 
     profile.user.log_event("Membership payment failed", "stripe")
+    record_payment(ctx)
 
     failed_subject, failed_message = payment_failed_copy(profile, ctx.data)
 
@@ -783,9 +820,21 @@ def handle_subscription_updated(ctx):
     transaction.on_commit(_on_commit_overdue_reminder)
 
 
+def handle_invoice_finalized(ctx):
+    """An invoice was issued: record the payment it asks for."""
+    record_payment(ctx)
+
+
+def handle_invoice_voided(ctx):
+    """An invoice was cancelled before it was paid."""
+    record_payment(ctx)
+
+
 HANDLERS = {
+    "invoice.finalized": handle_invoice_finalized,
     "invoice.paid": handle_invoice_paid,
     "invoice.payment_failed": handle_invoice_payment_failed,
+    "invoice.voided": handle_invoice_voided,
     "customer.subscription.updated": handle_subscription_updated,
     "customer.subscription.deleted": handle_subscription_deleted,
 }
