@@ -11,6 +11,9 @@ precisely the ones a well-behaved builder would not construct.
 from api_billing.stripe_utils import (
     format_invoice_amount,
     invoice_billing_reason,
+    invoice_line_is_proration,
+    invoice_line_is_subscription,
+    invoice_line_price_id,
     invoice_subscription_id,
     is_subscription_invoice,
 )
@@ -52,6 +55,45 @@ class TestInvoiceSubscriptionId:
 
     def test_an_invoice_with_no_subscription_anywhere_yields_none(self):
         assert invoice_subscription_id({"id": "in_123"}) is None
+
+
+class TestInvoiceLines:
+    BASIL_SUBSCRIPTION_LINE = {
+        "parent": {
+            "type": "subscription_item_details",
+            "subscription_item_details": {"proration": True},
+        },
+        "pricing": {"price_details": {"price": "price_123"}},
+    }
+
+    def test_the_legacy_price_is_an_object(self):
+        assert invoice_line_price_id({"price": {"id": "price_123"}}) == "price_123"
+
+    def test_the_basil_price_is_an_id(self):
+        assert invoice_line_price_id(self.BASIL_SUBSCRIPTION_LINE) == "price_123"
+
+    def test_the_basil_price_can_be_expanded(self):
+        line = {"pricing": {"price_details": {"price": {"id": "price_123"}}}}
+
+        assert invoice_line_price_id(line) == "price_123"
+
+    def test_a_line_without_a_price(self):
+        assert invoice_line_price_id({}) is None
+
+    def test_a_legacy_subscription_line(self):
+        assert invoice_line_is_subscription({"type": "subscription"})
+        assert not invoice_line_is_subscription({"type": "invoiceitem"})
+
+    def test_a_basil_subscription_line(self):
+        assert invoice_line_is_subscription(self.BASIL_SUBSCRIPTION_LINE)
+        assert not invoice_line_is_subscription(
+            {"parent": {"type": "invoice_item_details"}}
+        )
+
+    def test_a_proration_in_either_schema(self):
+        assert invoice_line_is_proration({"proration": True})
+        assert invoice_line_is_proration(self.BASIL_SUBSCRIPTION_LINE)
+        assert not invoice_line_is_proration({"type": "subscription"})
 
 
 class TestBillingReason:

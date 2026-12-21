@@ -8,7 +8,7 @@ import pytest
 from subscriptions import payments
 from subscriptions.models import Payment, Subscription
 from subscriptions.payments import ReportedPayment
-from tests.factories import ProfileFactory
+from tests.factories import PaymentPlanFactory, ProfileFactory
 
 pytestmark = pytest.mark.django_db
 
@@ -101,6 +101,40 @@ class TestRecord:
 
         assert payment.period_start == T0
         assert payment.version == 1
+
+    def test_the_price_names_the_plan(self, row):
+        plan = PaymentPlanFactory()
+
+        payment = payments.record(row, reported(price_id=plan.stripe_id))
+
+        assert payment.plan == plan
+
+    def test_a_price_no_plan_holds_leaves_the_plan_empty(self, row):
+        payment = payments.record(row, reported(price_id="price_unknown"))
+
+        assert payment.plan is None
+        assert payments.record(row, reported(price_id="price_unknown")).version == 1
+
+    def test_the_plan_never_changes_once_known(self, row):
+        plan = PaymentPlanFactory()
+        payments.record(row, reported(price_id=plan.stripe_id))
+
+        payment = payments.record(
+            row, reported(price_id=PaymentPlanFactory().stripe_id)
+        )
+
+        assert payment.plan == plan
+
+    def test_a_later_report_fills_a_plan_unknown_before(self, row):
+        payments.record(row, reported(state=Payment.State.PAID, paid_at=T0))
+        plan = PaymentPlanFactory()
+
+        payment = payments.record(
+            row, reported(state=Payment.State.PAID, paid_at=T0, price_id=plan.stripe_id)
+        )
+
+        assert payment.plan == plan
+        assert payment.version == 2
 
     def test_a_payment_stays_with_its_subscription(self, row):
         payments.record(row, reported())

@@ -19,6 +19,7 @@ PAYMENT_FIELDS = (
     "state",
     "amount_cents",
     "currency",
+    "plan",
     "period_start",
     "period_end",
     "due_date",
@@ -82,12 +83,12 @@ class PaymentAdmin(ReadOnly, admin.ModelAdmin):
     list_display = (
         "id",
         "subscription",
-        *PAYMENT_FIELDS[:3],
+        *PAYMENT_FIELDS[:4],
         "paid_at",
         "external_ref",
     )
     list_filter = ("state", "provider", "currency")
-    list_select_related = ("subscription__payer",)
+    list_select_related = ("subscription__payer", "plan")
     search_fields = (
         "external_ref",
         "subscription__external_ref",

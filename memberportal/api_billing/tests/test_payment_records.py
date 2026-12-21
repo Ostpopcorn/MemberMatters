@@ -38,6 +38,25 @@ def stripe_invoice(schema="legacy", **fields):
     return build_invoice(schema, **values)
 
 
+def line(schema, price, start=JAN_1, end=FEB_1, proration=False, kind="subscription"):
+    """An invoice line billing `price` for a period, in either schema."""
+    if schema == "basil":
+        return {
+            "parent": {
+                "type": f"{kind}_item_details",
+                "subscription_item_details": {"proration": proration},
+            },
+            "pricing": {"price_details": {"price": price}},
+            "period": {"start": start, "end": end},
+        }
+    return {
+        "type": "subscription" if kind == "subscription" else "invoiceitem",
+        "price": {"id": price},
+        "proration": proration,
+        "period": {"start": start, "end": end},
+    }
+
+
 def paid(schema="legacy", **fields):
     values = {
         "status": "paid",
@@ -108,6 +127,48 @@ class TestReportedPayment:
         assert reported.period_start is None
         assert reported.period_end is None
 
+    def test_the_price_is_the_subscription_lines(self, invoice_schema):
+        invoice = stripe_invoice(
+            invoice_schema, lines={"data": [line(invoice_schema, "price_monthly")]}
+        )
+
+        assert reported_payment(invoice).price_id == "price_monthly"
+
+    def test_after_a_price_change_the_new_price_counts(self, invoice_schema):
+        # Prorations of both prices for the rest of January, then February
+        # at the new price.
+        lines = [
+            line(invoice_schema, "price_old", JAN_15, FEB_1, proration=True),
+            line(invoice_schema, "price_new", JAN_15, FEB_1, proration=True),
+            line(invoice_schema, "price_new", FEB_1, FEB_1 + 2419200),
+        ]
+        invoice = stripe_invoice(invoice_schema, lines={"data": lines})
+
+        assert reported_payment(invoice).price_id == "price_new"
+
+    def test_a_full_line_counts_before_a_proration_of_the_same_period(
+        self, invoice_schema
+    ):
+        lines = [
+            line(invoice_schema, "price_old", proration=True),
+            line(invoice_schema, "price_monthly"),
+        ]
+        invoice = stripe_invoice(invoice_schema, lines={"data": lines})
+
+        assert reported_payment(invoice).price_id == "price_monthly"
+
+    def test_a_one_off_line_has_no_say(self, invoice_schema):
+        lines = [
+            line(invoice_schema, "price_monthly"),
+            line(invoice_schema, "price_fee", JAN_1, FEB_1 + 1, kind="invoice"),
+        ]
+        invoice = stripe_invoice(invoice_schema, lines={"data": lines})
+
+        assert reported_payment(invoice).price_id == "price_monthly"
+
+    def test_lines_without_a_price_give_none(self):
+        assert reported_payment(stripe_invoice()).price_id is None
+
     def test_an_invoice_without_amounts_reads_as_zero(self):
         reported = reported_payment(
             build_invoice(status="open", amount_due=None, amount_paid=None)
@@ -165,6 +226,25 @@ class TestWebhooksRecordPayments:
         recorded = payment()
         assert recorded.state == Payment.State.PAID
         assert recorded.paid_at == when(JAN_15)
+
+    def test_a_payment_records_the_plan_it_was_asked_for_under(
+        self, send, subscribed_member, invoice_schema
+    ):
+        plan = subscribed_member.membership_plan
+        lines = {"data": [line(invoice_schema, plan.stripe_id)]}
+
+        send("invoice.finalized", stripe_invoice(invoice_schema, lines=lines))
+
+        assert payment().plan == plan
+
+    def test_a_price_no_plan_holds_leaves_the_plan_empty(
+        self, send, subscribed_member, invoice_schema
+    ):
+        lines = {"data": [line(invoice_schema, "price_unknown")]}
+
+        send("invoice.finalized", stripe_invoice(invoice_schema, lines=lines))
+
+        assert payment().plan is None
 
     def test_a_payment_is_recorded_without_the_invoice_being_issued_first(
         self, send, subscribed_member

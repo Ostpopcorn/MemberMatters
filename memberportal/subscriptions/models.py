@@ -107,6 +107,17 @@ class Payment(models.Model):
     # later change to the plan's price leaves it alone. Whole cents.
     amount_cents = models.IntegerField()
     currency = models.CharField(max_length=3)
+    # The plan, and so the price, the payment was asked for under: the
+    # subscription's plan can change within its tier, so the history of what
+    # was paid at which price is kept here. Empty when the provider names a
+    # price no plan holds.
+    plan = models.ForeignKey(
+        "api_admin_tools.PaymentPlan",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="payments",
+    )
     # The time the payment pays for. Unknown when the provider doesn't say.
     period_start = models.DateTimeField(null=True, blank=True)
     period_end = models.DateTimeField(null=True, blank=True)

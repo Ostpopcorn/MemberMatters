@@ -37,6 +37,9 @@ class ReportedPayment:
     period_end: Optional[datetime] = None
     due_date: Optional[datetime] = None
     paid_at: Optional[datetime] = None
+    # The provider's id for the price the payment was asked for at. For
+    # Stripe, the price id a PaymentPlan holds as its stripe_id.
+    price_id: Optional[str] = None
 
 
 def subscription_for(payer, external_ref, at=None):
@@ -64,6 +67,14 @@ def subscription_for(payer, external_ref, at=None):
     return earlier[-1] if earlier else rows[0]
 
 
+def _plan_id(price_id):
+    """The plan holding the provider's price, or None if no plan does."""
+    if not price_id:
+        return None
+    plans = Payment._meta.get_field("plan").related_model.objects
+    return plans.filter(stripe_id=price_id).values_list("pk", flat=True).first()
+
+
 def _values(payment, reported):
     """The fields `reported` sets on `payment`."""
     values = {
@@ -71,6 +82,9 @@ def _values(payment, reported):
         "period_end": reported.period_end or payment.period_end,
         "due_date": reported.due_date or payment.due_date,
     }
+    # The plan a payment was asked for under never changes once known.
+    if payment.plan_id is None:
+        values["plan_id"] = _plan_id(reported.price_id)
     if payment.pk is not None and payment.state in Payment.FINAL_STATES:
         # Paid and void are final. A report of another state is an older
         # event delivered late, so the amount and payment date stay too.

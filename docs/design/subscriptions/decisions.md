@@ -124,8 +124,11 @@ explicit data fix.
 `subscriptions/payments.py` writes `Payment` rows, one per invoice, from what Stripe
 reports about it. A report that is replayed changes nothing, and `paid` and `void`
 are final: a report of another state leaves them, and the amount and date they
-were paid with, as they are. Recording a payment changes no subscription and no
-Profile column.
+were paid with, as they are. A payment records the plan it was paid under: the
+plan whose Stripe price the invoice's subscription line charges. It is set once,
+when it is first known, and never changed, so a plan the member moves to later
+leaves their past payments alone. Recording a payment changes no subscription and
+no Profile column.
 
 Reason: webhooks arrive late, out of order and more than once, and the backfill
 reads the same invoices again. A final state that an older event could undo would

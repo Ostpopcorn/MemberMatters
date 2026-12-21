@@ -53,8 +53,9 @@
 - Each Stripe invoice is recorded as a `Payment` on the subscription it belongs
   to, from four invoice webhooks; `invoice.finalized` and `invoice.voided` are new
   and need adding to the Stripe endpoint. Webhooks find the subscription an event
-  names among the member's rows by its Stripe ID. Payments show read-only in the
-  Django admin.
+  names among the member's rows by its Stripe ID. Each payment records the plan
+  it was paid under, from the Stripe price on the invoice. Payments show read-only
+  in the Django admin.
 - `manage.py backfill_billing_history` fills in payments and subscription dates
   from before, read from Stripe at the billing check's rate limit; `--history`
   also adds ended Stripe subscriptions as history.

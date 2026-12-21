@@ -17,7 +17,7 @@ Each rule is either **implemented**, and the code and tests match it, or
 | Subscription | One `Subscription` row: one member paying for one plan, from start to end. A row is never reused: a member who comes back gets a new one (D1). |
 | Payer | The member a subscription bills. `Profile.current_subscription` is the subscription this member pays for, not the one that gives them access (D2). |
 | Current subscription | The subscription `Profile.current_subscription` points at. A member has at most one. |
-| Payment | One `Payment` row: one Stripe invoice for a subscription, `unpaid`, `paid` or `void` (D16). |
+| Payment | One `Payment` row: one Stripe invoice for a subscription, `unpaid`, `paid` or `void`, and the plan it was paid under (D16). |
 | Live | `active` or `cancelling`. |
 | Access | `Profile.state`. It is separate from the subscription's state: a live subscription does not grant access by itself (see [Access](#access)). |
 | Lock | `Profile.state_locked`: an admin's decision that outranks billing. |
@@ -133,6 +133,12 @@ Rules about payments:
   replace a cancelled one belongs to the new row. *Implemented.*
 - **Amounts are copied, in whole cents.** A later change to a plan's price leaves
   past payments alone. *Implemented.*
+- **A payment records the plan it was paid under**, found by the Stripe price on
+  the invoice's subscription line. When an invoice charges more than one price,
+  such as after a change of plan in the middle of a period, it is the price of the
+  line whose period ends last, and a full line before a proration. A price that no
+  plan has leaves the plan empty, and a later report fills it once the plan
+  exists. Once recorded, the plan never changes. *Implemented.*
 - **The status follows from the state and the payments** (D19). `inactive` for a
   cancelled subscription, `cancelling` for a cancelling one, and for an active one
   `pending` if it is billed by invoice and no payment for its Stripe subscription

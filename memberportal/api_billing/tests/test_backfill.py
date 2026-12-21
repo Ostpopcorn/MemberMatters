@@ -58,7 +58,14 @@ class FakeStripe:
         }
         self.invoices.setdefault(subscription_id, [])
 
-    def invoice(self, subscription_id, invoice_id, status="paid", created=JAN_1):
+    def invoice(
+        self,
+        subscription_id,
+        invoice_id,
+        status="paid",
+        created=JAN_1,
+        price="price_monthly",
+    ):
         self.invoices.setdefault(subscription_id, []).append(
             {
                 "id": invoice_id,
@@ -72,7 +79,11 @@ class FakeStripe:
                 },
                 "lines": {
                     "data": [
-                        {"period": {"start": created, "end": created + 31 * 86400}}
+                        {
+                            "type": "subscription",
+                            "price": {"id": price},
+                            "period": {"start": created, "end": created + 31 * 86400},
+                        }
                     ]
                 },
             }
@@ -149,6 +160,7 @@ class TestTrackedSubscriptions:
         assert recorded["in_1"].state == Payment.State.PAID
         assert recorded["in_1"].paid_at == when(JAN_1)
         assert recorded["in_2"].state == Payment.State.UNPAID
+        assert {p.plan for p in recorded.values()} == {member.membership_plan}
         assert (result.subscriptions, result.invoices) == (1, 2)
         assert (result.payments, result.dated) == (2, 1)
 

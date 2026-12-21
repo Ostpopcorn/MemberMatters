@@ -8,6 +8,12 @@ from membermatters.dates import from_unix
 from subscriptions.models import Payment
 from subscriptions.payments import ReportedPayment
 
+from .stripe_utils import (
+    invoice_line_is_proration,
+    invoice_line_is_subscription,
+    invoice_line_price_id,
+)
+
 # A draft invoice asks for nothing yet, so it isn't recorded. An uncollectible
 # one is still owed, and Stripe still takes payment for it.
 STATE_FOR_STATUS = {
@@ -32,6 +38,30 @@ def _period(invoice):
         from_unix(min(starts)) if starts else None,
         from_unix(max(ends)) if ends else None,
     )
+
+
+def _price_id(invoice):
+    """The Stripe price the invoice bills its subscription at.
+
+    That is the price of the subscription line covering the latest period, a
+    full line before a proration: after a price change mid-period, an invoice
+    carries prorations of both prices and the next period at the new one.
+    """
+    lines = [
+        line
+        for line in (invoice.get("lines") or {}).get("data") or []
+        if invoice_line_is_subscription(line) and invoice_line_price_id(line)
+    ]
+    if not lines:
+        return None
+    latest = max(
+        lines,
+        key=lambda line: (
+            (line.get("period") or {}).get("end") or 0,
+            not invoice_line_is_proration(line),
+        ),
+    )
+    return invoice_line_price_id(latest)
 
 
 def reported_payment(invoice, paid_at=None):
@@ -65,4 +95,5 @@ def reported_payment(invoice, paid_at=None):
         period_end=period_end,
         due_date=from_unix(invoice.get("due_date")),
         paid_at=paid_at,
+        price_id=_price_id(invoice),
     )

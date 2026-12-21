@@ -27,6 +27,39 @@ def invoice_subscription_id(invoice_data):
     return invoice_data.get("subscription")
 
 
+def _object_id(value):
+    """The id of a field Stripe sends as an id or, when expanded, an object."""
+    if isinstance(value, dict):
+        return value.get("id")
+    return value or None
+
+
+def invoice_line_price_id(line):
+    # API 2025-03-31.basil moved InvoiceLineItem.price to
+    # InvoiceLineItem.pricing.price_details.price, as it moved the invoice's
+    # subscription. Read whichever the payload has.
+    details = (line.get("pricing") or {}).get("price_details") or {}
+    if "price" in details:
+        return _object_id(details["price"])
+    return _object_id(line.get("price"))
+
+
+def invoice_line_is_subscription(line):
+    """Whether the line bills a subscription item, rather than a one-off
+    invoice item."""
+    parent = line.get("parent") or {}
+    if parent.get("type"):
+        return parent["type"] == "subscription_item_details"
+    return line.get("type") == "subscription"
+
+
+def invoice_line_is_proration(line):
+    details = (line.get("parent") or {}).get("subscription_item_details") or {}
+    if "proration" in details:
+        return bool(details["proration"])
+    return bool(line.get("proration"))
+
+
 def invoice_billing_reason(invoice_data):
     return invoice_data.get("billing_reason")
 
