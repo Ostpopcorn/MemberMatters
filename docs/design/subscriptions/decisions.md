@@ -186,12 +186,15 @@ Reason: webhooks arrive late, out of order and more than once, and the backfill
 reads the same invoices again. A final state that an older event could undo would
 make the record depend on delivery order.
 
-**D19. Payments are deleted with their subscription, and so with their payer.**
-Reason: subscription rows are deleted with their payer, as the Profile columns
-were before them, and Stripe keeps every invoice. While Stripe holds every payment,
-deleting a member loses nothing that only MemberMatters recorded. Payments that
+**D19. Payments are kept with their subscription.** A payment goes only with
+its subscription: the foreign key cascades. Subscriptions are never deleted (D1),
+so neither are payments, and the Django admin refuses to delete a member who has
+either.
+
+Reason: a subscription's payments are its history, which MemberMatters' own clock,
+households and two tiers read. Stripe keeps every invoice too, but payments that
 only MemberMatters records, such as cash or bank transfers recorded by hand after
-phase 4, need a retention rule first, and this decision is made again then.
+phase 4, exist nowhere else.
 
 **D20. A webhook acts on the subscription the event names.** The Stripe customer
 only identifies the payer; the event's subscription ID picks out which of the
