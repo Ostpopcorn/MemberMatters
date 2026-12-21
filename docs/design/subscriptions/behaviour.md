@@ -14,7 +14,9 @@ Each rule is either **implemented**, and the code and tests match it, or
 | Word | Meaning |
 | --- | --- |
 | Member | A `Profile`. |
-| Subscription | One `Subscription` row: one member paying for one plan, from start to end. A row is never reused: a member who comes back gets a new one (D1). |
+| Subscription | One `Subscription` row: one payer paying for one tier, from start to end. A row is never reused: a member who comes back gets a new one (D1). |
+| Tier | `MemberTier`, a Stripe product: what a subscription is for. A subscription's tier never changes (D17). |
+| Plan | `PaymentPlan`, a Stripe price: what is paid and how often. A subscription's plan is the price it bills now, and can change to another plan of the same tier (D17). |
 | Payer | The member a subscription bills. `Profile.current_subscription` is the subscription this member pays for, not the one that gives them access (D2). |
 | Current subscription | The subscription `Profile.current_subscription` points at. A member has at most one. |
 | Payment | One `Payment` row: one Stripe invoice for a subscription, `unpaid`, `paid` or `void`, and the plan it was paid under (D18). |
@@ -72,17 +74,42 @@ Rules about the table:
   `subscriptions/records.py`, refuses any event the table does not allow, and the
   views and webhooks consult the table before calling Stripe. *Implemented.*
 - **The state alone decides whether an event is allowed** (D8). Whether a Stripe
-  subscription ID exists does not choose the command. A member's or admin's command
-  that acts on an existing subscription calls Stripe with its ID, so without one it
-  is refused as a data error, which the billing check reports
+  subscription ID exists does not choose the command. A member's command that acts
+  on an existing subscription calls Stripe with its ID, so without one it is
+  refused as a data error, which the billing check reports
   (`status_without_subscription`). A missing plan is an error. *Implemented.*
+- **An admin's buttons work whatever the columns say, unless Stripe refuses**
+  (D16). An admin's cancel without a Stripe ID, at period end or now, deactivates
+  the member and leaves the columns and rows as they are. *Implemented.* A cancel
+  that Stripe refuses changes nothing, and the admin's dialog says it failed.
+  *Implemented.* Make Member and Cancel membership warn the admin where the result
+  leaves the columns inconsistent: both when the columns say inactive but still
+  name a Stripe subscription, and Cancel membership when there is no Stripe ID to
+  cancel by. The warnings come from `admin_heads_up()` in
+  `subscriptions/transitions.py`. *Implemented.*
 - **A cancelled subscription is never live again** (D9). An event that would make
   one live starts a new subscription with the same plan and Stripe ID, and the
   cancelled row stays cancelled. *Implemented.*
+- **Columns that differ from a cancelled current subscription start a new one**
+  (D4, D9), such as a status set back to `active` in the Django admin, or by older
+  code after a rollback. The cancelled row keeps its plan and status. *Implemented.*
+- **A subscription keeps its tier** (D17). Columns naming another plan of the same
+  tier update the current subscription in place. Columns naming a plan of another
+  tier end it and start a new one with the same Stripe subscription.
+  *Implemented.*
+- **Adoption records when it ends or starts a subscription.** A subscription the
+  columns end ends now, and a new one that takes over the same Stripe subscription
+  starts now. *Implemented.*
 - **Resuming is possible only while `cancelling`** (D10). After a subscription has
   ended, the member signs up again. *Implemented.*
 - **A member may resume a cancellation made by an admin** (D11). An admin who wants
   to stop that locks the member. *Implemented.*
+- **A member learns that a command is refused before trying it.** Where the table
+  refuses a member's sign up, cancel or resume while the columns name a
+  subscription, the plan page shows a message to contact the organisers in place
+  of the button. Where the member has no subscription at all, as after Make Member,
+  the button is left out. The plan page reads this from `member_button()` in
+  `subscriptions/transitions.py`. *Implemented.*
 - **A webhook acts on the subscription the event names** (D20), found among the
   payer's subscriptions by its Stripe ID. Only the current subscription changes
   state. An invoice event for one of the payer's earlier subscriptions records its
@@ -163,6 +190,8 @@ ended.
 | Stripe: invoice paid | Activated if not already active and the requirements are met; otherwise the member is told what is missing. |
 | Member cancels a pending signup | The signup is cancelled. |
 | Admin cancels now | Deactivated. |
+| Admin cancels without a Stripe ID | Deactivated at once, at period end or now; the billing columns and rows are left as they are (D16). |
+| Admin makes member | Activated, unless locked; the billing columns and rows are left as they are (D16). |
 | Stripe: subscription deleted | Deactivated. A signup that never activated lapses, and the member is emailed. |
 | Cancelling at period end, resuming | No change until the subscription ends. |
 
@@ -185,6 +214,7 @@ Each rule names the billing check finding that reports a break of it.
 | A `cancelled` subscription never becomes live again (D1). | None |
 | A subscription never changes its payer or its Stripe ID. | None; only the writer changes rows |
 | Only `subscriptions/records.py` writes subscriptions and the three Profile columns. An edit of the columns in the Django admin is brought into the rows. | None |
+| A live subscription has the member's billing method; a cancelled one keeps the method it ended with. An edit in the Django admin is brought into the current row. | `mirror_mismatch` (critical) |
 | A Stripe invoice is recorded as one payment, by `subscriptions/payments.py` only. | None; a unique constraint on the invoice ID |
 | A `paid` or `void` payment never changes state (D18). | None |
 | A paid payment has a payment date and an amount. | `payment_without_paid_date`, `payment_without_amount` (warning) |

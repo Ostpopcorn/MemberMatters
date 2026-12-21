@@ -1,5 +1,6 @@
-"""The Django admin: subscriptions and payments are shown read-only, and an admin's edit of a
-member's billing columns brings their subscription rows along."""
+"""The Django admin: subscriptions and payments are shown read-only and keep a
+member who has them from being deleted, and an admin's edit of a member's billing
+columns brings their subscription rows along."""
 
 from types import SimpleNamespace
 
@@ -80,6 +81,26 @@ def test_the_payment_list_renders(client, superuser, member):
     assert b"in_1" in response.content
 
 
+@pytest.mark.parametrize(
+    "url_name, key",
+    [
+        ("admin:profile_user_delete", lambda member: member.user.pk),
+        ("admin:profile_profile_delete", lambda member: member.pk),
+    ],
+)
+def test_a_member_with_subscriptions_is_never_deleted(
+    client, superuser, member, url_name, key
+):
+    """Deleting the member would delete their subscription history (D1)."""
+    url = reverse(url_name, args=[key(member)])
+
+    response = client.post(url, {"post": "yes"})
+
+    assert response.status_code == 403
+    assert Profile.objects.filter(pk=member.pk).exists()
+    assert member.subscriptions.exists()
+
+
 def test_the_profile_page_lists_the_subscriptions(client, superuser, member):
     response = client.get(reverse("admin:profile_profile_change", args=[member.pk]))
 
@@ -108,6 +129,15 @@ def test_an_edited_status_reaches_the_subscription(superuser, member):
 
     assert Profile.objects.get(pk=member.pk).current_subscription is None
     assert member.subscriptions.get().state == Subscription.State.CANCELLED
+
+
+def test_an_edited_billing_method_reaches_the_subscription(superuser, member):
+    member.billing_method = "invoice"
+
+    save_in_admin(member, superuser, ["billing_method"])
+
+    current = Profile.objects.get(pk=member.pk).current_subscription
+    assert current.billing_method == "invoice"
 
 
 def test_other_edits_leave_the_subscriptions_alone(superuser, member):

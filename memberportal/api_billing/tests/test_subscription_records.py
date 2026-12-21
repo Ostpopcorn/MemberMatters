@@ -83,7 +83,18 @@ def test_signing_up_beside_a_leftover_subscription_is_refused(
     response = post(api_client, profile, f"/api/billing/plans/{plan.pk}/signup/")
 
     assert response.status_code == 409
+    assert response.data["message"] == "paymentPlans.billingDetailsMismatch"
     assert current(profile).external_ref == "sub_old"
+
+
+def test_a_refused_signup_says_why(api_client, stripe_must_not_create):
+    profile = ProfileFactory(stripe_subscription_id="sub_old")
+    plan = PaymentPlanFactory()
+
+    response = post(api_client, profile, f"/api/billing/plans/{plan.pk}/signup/")
+
+    assert response.status_code == 409
+    assert response.data.get("message")
 
 
 @pytest.mark.parametrize(
@@ -188,15 +199,34 @@ def test_an_admin_cancelling_at_period_end_marks_it_cancelling(
 
 
 @pytest.mark.parametrize("timing", ["at_period_end", "immediately"])
-def test_an_admin_cancel_without_a_stripe_id_is_refused(api_client, timing):
-    profile = member(subscription_status="active", stripe_subscription_id=None)
-    state = profile.state
+def test_an_admin_cancel_without_a_stripe_id_only_deactivates(
+    api_client, monkeypatch, timing
+):
+    for method in ("modify", "delete"):
+        monkeypatch.setattr(
+            f"stripe.Subscription.{method}",
+            lambda *args, **kwargs: pytest.fail("Stripe was called."),
+        )
+    profile = member(
+        state="active", subscription_status="active", stripe_subscription_id=None
+    )
+    subscription = current(profile)
+    columns = (profile.membership_plan_id, None, "active")
 
     response = admin_cancels(api_client, profile, timing)
 
-    assert response.status_code == 409
-    assert current(profile).state == Subscription.State.ACTIVE
-    assert Profile.objects.get(pk=profile.pk).state == state
+    assert response.data["success"] is True
+    stored = Profile.objects.get(pk=profile.pk)
+    assert stored.state == "inactive"
+    assert (
+        stored.membership_plan_id,
+        stored.stripe_subscription_id,
+        stored.subscription_status,
+    ) == columns
+    assert stored.current_subscription == subscription
+    subscription.refresh_from_db()
+    assert subscription.state == Subscription.State.ACTIVE
+    assert subscription.version == 1
 
 
 def test_an_admin_cancel_with_no_subscription_deactivates(api_client):

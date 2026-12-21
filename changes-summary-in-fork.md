@@ -2,6 +2,13 @@
 
 ## Billing / Stripe hardening & invoicing
 
+- **Stripe API versions**: requests use API version 2025-09-30.clover
+  (`STRIPE_API_VERSION`, stripe-python 14.4), and webhook events are only
+  accepted in the clover and dahlia releases (`STRIPE_WEBHOOK_API_MAJORS`).
+  Other versions are rejected with a 400, an error in the log and Sentry, and
+  an email to the admin. Existing installs must move their webhook endpoint to
+  a supported version first (docs/UPGRADING.md). New subscriptions are still
+  created in classic billing mode, which clover no longer defaults to.
 - New **"Pay by Invoice"** billing method (`ENABLE_INVOICE_BILLING`, due-days,
   notes) plus a **Pending Invoices** admin screen with mark-as-paid.
 - Extensive webhook hardening: idempotency, race/lock-contention fixes, scoping
@@ -46,10 +53,22 @@
 - One transition table (`subscriptions/transitions.py`) decides which plan
   change is allowed in which state, for members, admins and Stripe's webhooks
   alike. Behaviour changes only for inconsistent billing columns: a plan can be
-  resumed only while it is cancelling, a command that needs the Stripe
-  subscription is refused when the columns lack its ID, and a payment or cancel
-  for a subscription the columns say has ended starts a new row instead of
-  reopening the old one. The design is in `docs/design/subscriptions/`.
+  resumed only while it is cancelling, a member's command that needs the Stripe
+  subscription is refused when the columns lack its ID (an admin's cancel then
+  deactivates the member, as before), and a payment or cancel for a
+  subscription the columns say has ended starts a new row instead of reopening
+  the old one. The design is in `docs/design/subscriptions/`.
+- The member's plan page says up front when sign up, cancel or resume would be
+  refused for inconsistent billing columns, and asks them to contact the
+  organisers. A member made a member by hand no longer sees a Resume button
+  that can't work.
+- An admin's "Make Member" and "Cancel membership" work whatever the billing
+  columns say, and their dialogs warn when the result leaves the columns
+  inconsistent. The warnings go once MemberMatters' own clock adds manual
+  subscriptions.
+- A plan or tier that members are on, or have been on, can't be deleted: the
+  admin page explains why and suggests hiding it instead of failing with
+  "Request failed".
 - Each Stripe invoice is recorded as a `Payment` on the subscription it belongs
   to, from four invoice webhooks; `invoice.finalized` and `invoice.voided` are new
   and need adding to the Stripe endpoint. Webhooks find the subscription an event

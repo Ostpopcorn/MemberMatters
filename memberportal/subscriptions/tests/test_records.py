@@ -6,6 +6,7 @@ from datetime import datetime
 from datetime import timezone as dt_timezone
 
 import pytest
+from django.utils import timezone
 
 from profile.models import Profile
 from subscriptions import records
@@ -228,6 +229,27 @@ class TestACancelledSubscriptionIsNeverRevived:
         assert old.state == Subscription.State.CANCELLED
         assert columns(member) == (plan_id, "sub_1", status)
 
+    @pytest.mark.parametrize(
+        "change, event",
+        [
+            (records.mark_active, Event.PAYMENT),
+            (records.mark_cancelling, Event.ADMIN_CANCEL_AT_PERIOD_END),
+        ],
+    )
+    def test_the_new_subscription_is_billed_the_way_the_member_is(self, change, event):
+        member = subscribed(status="inactive", billing_method="card")
+        records.adopt_profile_columns(locked(member))
+        old = Profile.objects.get(pk=member.pk).current_subscription
+        # Changed while the subscription was cancelled, which keeps its own.
+        Profile.objects.filter(pk=member.pk).update(billing_method="invoice")
+
+        new = change(locked(member), event)
+
+        assert new.billing_method == "invoice"
+        assert records.billing_method_matches(Profile.objects.get(pk=member.pk))
+        old.refresh_from_db()
+        assert old.billing_method == "card"
+
     def test_a_resume_is_refused(self):
         member = subscribed(status="inactive")
 
@@ -334,6 +356,35 @@ class TestAdoption:
         assert current.legacy_status == "cancelling"
         assert current.state == Subscription.State.CANCELLING
 
+    def test_a_cancelled_row_is_never_revived_in_place(self):
+        # Columns saying inactive while still naming a subscription, then
+        # edited back to active, as the billing check's advice leads an admin
+        # to do in the Django admin.
+        member = subscribed(status="inactive")
+        records.adopt_profile_columns(locked(member))
+        cancelled = Profile.objects.get(pk=member.pk).current_subscription
+        Profile.objects.filter(pk=member.pk).update(subscription_status="active")
+
+        records.adopt_profile_columns(locked(member))
+
+        cancelled.refresh_from_db()
+        assert cancelled.state == Subscription.State.CANCELLED
+        current = Profile.objects.get(pk=member.pk).current_subscription
+        assert current.pk != cancelled.pk
+        assert current.state == Subscription.State.ACTIVE
+        assert current.external_ref == "sub_1"
+
+    def test_a_row_cancelled_in_place_records_when(self):
+        member = subscribed()
+        records.adopt_profile_columns(locked(member))
+        Profile.objects.filter(pk=member.pk).update(subscription_status="inactive")
+
+        records.adopt_profile_columns(locked(member))
+
+        current = member.subscriptions.get()
+        assert current.state == Subscription.State.CANCELLED
+        assert current.cancelled_at is not None
+
     def test_another_subscription_id_closes_the_old_row(self):
         member = subscribed()
         records.adopt_profile_columns(locked(member))
@@ -345,6 +396,95 @@ class TestAdoption:
         assert current.external_ref == "sub_2"
         old = member.subscriptions.get(external_ref="sub_1")
         assert old.state == Subscription.State.CANCELLED
+
+    def test_a_cancelled_row_keeps_its_plan(self):
+        member = subscribed(status="inactive")
+        records.adopt_profile_columns(locked(member))
+        cancelled = Profile.objects.get(pk=member.pk).current_subscription
+        plan = cancelled.plan_id
+        Profile.objects.filter(pk=member.pk).update(
+            membership_plan=PaymentPlanFactory()
+        )
+
+        records.adopt_profile_columns(locked(member))
+
+        cancelled.refresh_from_db()
+        assert (cancelled.plan_id, cancelled.version) == (plan, 1)
+        assert records.mirror_matches(locked(member))
+
+    def test_a_plan_of_the_same_tier_updates_the_row_in_place(self):
+        member = subscribed()
+        records.adopt_profile_columns(locked(member))
+        dearer = PaymentPlanFactory(member_tier=member.membership_plan.member_tier)
+        Profile.objects.filter(pk=member.pk).update(membership_plan=dearer)
+
+        assert records.adopt_profile_columns(locked(member))
+
+        current = member.subscriptions.get()
+        assert current.plan == dearer
+        assert current.state == Subscription.State.ACTIVE
+        assert current.version == 2
+
+    def test_a_plan_of_another_tier_starts_a_new_subscription(self):
+        member = subscribed()
+        records.adopt_profile_columns(locked(member))
+        first = Profile.objects.get(pk=member.pk).current_subscription
+        other_tier = PaymentPlanFactory()
+        Profile.objects.filter(pk=member.pk).update(membership_plan=other_tier)
+        now = timezone.now()
+
+        records.adopt_profile_columns(locked(member), now=now)
+
+        first.refresh_from_db()
+        assert first.plan == member.membership_plan
+        assert first.state == Subscription.State.CANCELLED
+        assert first.cancelled_at == now
+        current = Profile.objects.get(pk=member.pk).current_subscription
+        assert (current.plan, current.external_ref, current.state) == (
+            other_tier,
+            "sub_1",
+            Subscription.State.ACTIVE,
+        )
+        assert current.started_at == now
+
+    def test_a_new_row_for_the_same_stripe_subscription_starts_now(self):
+        member = subscribed(status="inactive")
+        records.adopt_profile_columns(locked(member))
+        Profile.objects.filter(pk=member.pk).update(subscription_status="active")
+        now = timezone.now()
+
+        records.adopt_profile_columns(locked(member), now=now)
+
+        assert Profile.objects.get(pk=member.pk).current_subscription.started_at == now
+
+    def test_a_row_for_another_stripe_subscription_has_no_start(self):
+        member = subscribed()
+        records.adopt_profile_columns(locked(member))
+        Profile.objects.filter(pk=member.pk).update(stripe_subscription_id="sub_2")
+
+        records.adopt_profile_columns(locked(member))
+
+        assert Profile.objects.get(pk=member.pk).current_subscription.started_at is None
+
+    def test_a_live_row_takes_the_members_billing_method(self):
+        member = subscribed()
+        records.adopt_profile_columns(locked(member))
+        Profile.objects.filter(pk=member.pk).update(billing_method="invoice")
+
+        assert records.adopt_profile_columns(locked(member))
+
+        current = member.subscriptions.get()
+        assert (current.billing_method, current.version) == ("invoice", 2)
+        assert not records.adopt_profile_columns(locked(member))
+
+    def test_a_cancelled_row_keeps_its_billing_method(self):
+        member = subscribed(status="inactive")
+        records.adopt_profile_columns(locked(member))
+        Profile.objects.filter(pk=member.pk).update(billing_method="invoice")
+
+        assert not records.adopt_profile_columns(locked(member))
+
+        assert member.subscriptions.get().billing_method == "card"
 
     def test_emptied_columns_close_the_row(self):
         member = subscribed()

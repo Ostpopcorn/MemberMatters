@@ -47,6 +47,11 @@ MIRRORED_FIELDS = ("membership_plan", "stripe_subscription_id", "subscription_st
 # held. set_dates() writes them.
 DATE_FIELDS = ("started_at", "cancel_at", "cancelled_at")
 
+# The Profile fields adoption reads: the mirrored columns, and the billing
+# method, which code from before the table keeps on Profile and a live
+# subscription follows. Edits to any of them bring the rows into line.
+ADOPTED_FIELDS = (*MIRRORED_FIELDS, "billing_method")
+
 
 def mirror_values(subscription):
     """The mirrored columns, by attribute name, while `subscription` is current."""
@@ -94,6 +99,22 @@ def mirror_matches(profile):
     )
 
 
+def billing_method_matches(profile):
+    """Whether the member's live current subscription, if any, has the billing
+    method on their profile. A cancelled one keeps the method it ended with."""
+    current = profile.current_subscription
+    return (
+        current is None
+        or current.state == Subscription.State.CANCELLED
+        or current.billing_method == profile.billing_method
+    )
+
+
+def needs_adoption(profile):
+    """Whether adopt_profile_columns would change anything."""
+    return not (mirror_matches(profile) and billing_method_matches(profile))
+
+
 def _save(subscription):
     subscription.version += 1
     subscription.save()
@@ -111,6 +132,21 @@ def _close(subscription, now):
     _save(subscription)
 
 
+def _same_tier(subscription, profile):
+    """Whether the columns' plan is a plan of the subscription's tier (D17).
+
+    A plan missing on either side is a correction of inconsistent columns, not
+    a move to another tier.
+    """
+    if (
+        subscription.plan_id is None
+        or profile.membership_plan_id is None
+        or subscription.plan_id == profile.membership_plan_id
+    ):
+        return True
+    return subscription.plan.member_tier_id == profile.membership_plan.member_tier_id
+
+
 def adopt_profile_columns(profile, now=None):
     """Bring the member's subscription rows in line with the Profile columns.
 
@@ -118,18 +154,26 @@ def adopt_profile_columns(profile, now=None):
     never the columns.
     """
     if mirror_matches(profile):
-        return False
+        return _adopt_billing_method(profile)
 
     now = now or timezone.now()
     current = profile.current_subscription
     if (
         current is not None
+        and current.state != Subscription.State.CANCELLED
         and has_billing_columns(profile)
         and current.external_ref == profile.stripe_subscription_id
+        and _same_tier(current, profile)
     ):
-        # The same subscription, with another plan or status.
+        # The same subscription, with another plan of its tier or another
+        # status. A cancelled one is never changed (D1), and a subscription
+        # keeps its tier (D17): columns that differ from either start a new
+        # row below, as a payment would (D9).
         current.plan_id = profile.membership_plan_id
+        current.billing_method = profile.billing_method
         _set_status(current, profile.subscription_status)
+        if current.state == Subscription.State.CANCELLED:
+            current.cancelled_at = current.cancelled_at or now
         _save(current)
         logger.warning(
             "Updated subscription %s of profile %s from its billing columns.",
@@ -138,14 +182,23 @@ def adopt_profile_columns(profile, now=None):
         )
         return True
 
-    if current is not None:
+    if current is not None and current.state != Subscription.State.CANCELLED:
         _close(current, now)
     if has_billing_columns(profile):
+        # A row taking over the Stripe subscription of the one it replaces
+        # starts now, as one started by a payment does (D9). Otherwise when it
+        # started is unknown.
+        same_stripe_subscription = (
+            current is not None
+            and bool(current.external_ref)
+            and current.external_ref == profile.stripe_subscription_id
+        )
         adopted = Subscription(
             payer=profile,
             plan_id=profile.membership_plan_id,
             external_ref=profile.stripe_subscription_id,
             billing_method=profile.billing_method,
+            started_at=now if same_stripe_subscription else None,
         )
         _set_status(adopted, profile.subscription_status)
         _save(adopted)
@@ -158,6 +211,22 @@ def adopt_profile_columns(profile, now=None):
         profile.pk,
         adopted.pk if adopted else None,
         current.pk if current else None,
+    )
+    return True
+
+
+def _adopt_billing_method(profile):
+    """Give a live current subscription the billing method on the profile: the
+    same subscription can move between card and invoice (D17)."""
+    if billing_method_matches(profile):
+        return False
+    current = profile.current_subscription
+    current.billing_method = profile.billing_method
+    _save(current)
+    logger.warning(
+        "Updated the billing method of subscription %s of profile %s.",
+        current.pk,
+        profile.pk,
     )
     return True
 
@@ -205,12 +274,14 @@ def _change_status(profile, event, outcome, status, now):
     if current.state == Subscription.State.CANCELLED:
         # A cancelled subscription is never live again (D9): a new one takes
         # its place, for the same plan and Stripe subscription, so the columns
-        # end up as the code before the table left them.
+        # end up as the code before the table left them. Like every live
+        # subscription, it is billed the way the member is (D4); the cancelled
+        # one keeps the way it ended with.
         current = Subscription(
             payer=profile,
             plan_id=current.plan_id,
             external_ref=current.external_ref,
-            billing_method=current.billing_method,
+            billing_method=profile.billing_method,
             started_at=now,
         )
         profile.current_subscription = current

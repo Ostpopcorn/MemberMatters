@@ -6,8 +6,9 @@ allow, and the billing views and webhooks ask it before they call Stripe.
 
 The member's status decides the outcome, never whether a Stripe subscription ID
 happens to be set (D8). An event that acts on an existing subscription through
-Stripe needs that ID, though, so without it the event is refused as a data
-error, which the billing check reports.
+Stripe needs that ID, though. Without it a member's event is refused as a data
+error, which the billing check reports, and an admin's cancel deactivates the
+member and leaves the columns as they are (D16).
 
 While the Profile columns are read they are authoritative (D4), so the status
 is worked out from them. Two tiers will key the table by subscription kind as
@@ -52,7 +53,8 @@ class Outcome(str, enum.Enum):
     END = "end"
     # Allowed, and changes nothing.
     NOTHING = "nothing"
-    # No subscription to change; an admin's cancel deactivates the member.
+    # No subscription to change, or no Stripe ID to change it by: an admin's
+    # cancel deactivates the member and leaves the columns.
     DEACTIVATE_ONLY = "deactivate_only"
     REFUSE = "refuse"
 
@@ -126,16 +128,14 @@ TABLE = {
 del S, O
 
 # Member and admin events that act on an existing subscription by calling
-# Stripe with its ID. Webhook events always concern the subscription whose ID
-# the member's columns hold.
-NEEDS_STRIPE_ID = frozenset(
-    {
-        Event.CANCEL,
-        Event.RESUME,
-        Event.ADMIN_CANCEL_AT_PERIOD_END,
-        Event.ADMIN_CANCEL_NOW,
-    }
-)
+# Stripe with its ID, and what each does without one. Webhook events always
+# concern the subscription whose ID the member's columns hold.
+WITHOUT_STRIPE_ID = {
+    Event.CANCEL: Outcome.REFUSE,
+    Event.RESUME: Outcome.REFUSE,
+    Event.ADMIN_CANCEL_AT_PERIOD_END: Outcome.DEACTIVATE_ONLY,
+    Event.ADMIN_CANCEL_NOW: Outcome.DEACTIVATE_ONLY,
+}
 
 # The outcomes that need no existing subscription.
 WITHOUT_SUBSCRIPTION = frozenset(
@@ -165,9 +165,54 @@ def decide(profile, event):
     """What `event` does to the member's subscription."""
     outcome = TABLE[event][status_of(profile)]
     if (
-        event in NEEDS_STRIPE_ID
+        event in WITHOUT_STRIPE_ID
         and outcome not in WITHOUT_SUBSCRIPTION
         and not profile.stripe_subscription_id
     ):
-        return Outcome.REFUSE
+        return WITHOUT_STRIPE_ID[event]
     return outcome
+
+
+class MemberButton(str, enum.Enum):
+    """What a member's plan page does with the button for an event."""
+
+    ALLOWED = "allowed"
+    # Refused while the columns name a subscription: the page asks the member
+    # to contact the organisers instead.
+    REFUSED = "refused"
+    # Refused because there is no subscription at all, as for a member made a
+    # member by hand: the page leaves the button out.
+    NO_SUBSCRIPTION = "no_subscription"
+
+
+def member_button(profile, event):
+    """Whether the member's button for `event` works, and if not, why."""
+    if decide(profile, event) is not Outcome.REFUSE:
+        return MemberButton.ALLOWED
+    if status_of(profile) is Status.NONE:
+        return MemberButton.NO_SUBSCRIPTION
+    return MemberButton.REFUSED
+
+
+class AdminHeadsUp(str, enum.Enum):
+    """Why an admin's Make Member or Cancel membership warns (D16). These go
+    once MemberMatters' own clock adds a subscription type for manual payments."""
+
+    # Columns saying inactive but still naming a Stripe subscription.
+    INACTIVE_WITH_STRIPE_SUBSCRIPTION = "inactive_with_stripe_subscription"
+    # Columns naming a plan or status, but no Stripe subscription: an admin's
+    # cancel only deactivates the member.
+    NO_STRIPE_SUBSCRIPTION = "no_stripe_subscription"
+
+
+def admin_heads_up(profile):
+    """What an admin's buttons should warn about for this member, if anything."""
+    status = status_of(profile)
+    if status is Status.CANCELLED and profile.stripe_subscription_id:
+        return AdminHeadsUp.INACTIVE_WITH_STRIPE_SUBSCRIPTION
+    if (
+        status is not Status.NONE
+        and decide(profile, Event.ADMIN_CANCEL_NOW) is Outcome.DEACTIVATE_ONLY
+    ):
+        return AdminHeadsUp.NO_STRIPE_SUBSCRIPTION
+    return None

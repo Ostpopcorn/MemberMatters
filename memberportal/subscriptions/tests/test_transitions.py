@@ -5,7 +5,17 @@ from types import SimpleNamespace
 
 import pytest
 
-from subscriptions.transitions import Event, Outcome, Status, decide, status_of
+from subscriptions.transitions import (
+    AdminHeadsUp,
+    Event,
+    MemberButton,
+    Outcome,
+    Status,
+    admin_heads_up,
+    decide,
+    member_button,
+    status_of,
+)
 
 E, O = Event, Outcome
 
@@ -91,16 +101,26 @@ class TestWithoutAStripeId:
             (E.CANCEL, Status.CANCELLING),
             (E.CANCEL, Status.CANCELLED),
             (E.RESUME, Status.CANCELLING),
-            (E.ADMIN_CANCEL_AT_PERIOD_END, Status.ACTIVE),
-            (E.ADMIN_CANCEL_AT_PERIOD_END, Status.CANCELLED),
-            (E.ADMIN_CANCEL_NOW, Status.ACTIVE),
-            (E.ADMIN_CANCEL_NOW, Status.CANCELLED),
         ],
     )
-    def test_is_refused(self, event, status):
+    def test_a_members_event_is_refused(self, event, status):
         subscription_status, plan_id, _ = COLUMNS[status]
 
         assert decide(profile(subscription_status, plan_id, ""), event) is O.REFUSE
+
+    @pytest.mark.parametrize(
+        "event", [E.ADMIN_CANCEL_AT_PERIOD_END, E.ADMIN_CANCEL_NOW]
+    )
+    @pytest.mark.parametrize(
+        "status",
+        [Status.PENDING, Status.ACTIVE, Status.CANCELLING, Status.CANCELLED],
+    )
+    def test_an_admin_cancel_deactivates(self, event, status):
+        subscription_status, plan_id, _ = COLUMNS[status]
+
+        decided = decide(profile(subscription_status, plan_id, None), event)
+
+        assert decided is O.DEACTIVATE_ONLY
 
     def test_a_sign_up_needs_none(self):
         assert decide(profile("inactive", None, None), E.SIGN_UP) is O.START
@@ -109,3 +129,44 @@ class TestWithoutAStripeId:
         decided = decide(profile("inactive", None, None), E.ADMIN_CANCEL_NOW)
 
         assert decided is O.DEACTIVATE_ONLY
+
+
+@pytest.mark.parametrize(
+    "columns, expected",
+    [
+        (("inactive", None, None), None),
+        (("inactive", None, ""), None),
+        (("pending", 1, "sub_1"), None),
+        (("active", 1, "sub_1"), None),
+        (("cancelling", 1, "sub_1"), None),
+        (("inactive", 1, "sub_1"), AdminHeadsUp.INACTIVE_WITH_STRIPE_SUBSCRIPTION),
+        (("inactive", None, "sub_1"), AdminHeadsUp.INACTIVE_WITH_STRIPE_SUBSCRIPTION),
+        (("inactive", 1, None), AdminHeadsUp.NO_STRIPE_SUBSCRIPTION),
+        (("pending", 1, ""), AdminHeadsUp.NO_STRIPE_SUBSCRIPTION),
+        (("active", None, None), AdminHeadsUp.NO_STRIPE_SUBSCRIPTION),
+        (("cancelling", 1, None), AdminHeadsUp.NO_STRIPE_SUBSCRIPTION),
+    ],
+)
+def test_what_an_admins_buttons_warn_about(columns, expected):
+    assert admin_heads_up(profile(*columns)) is expected
+
+
+@pytest.mark.parametrize(
+    "event, columns, expected",
+    [
+        (E.CANCEL, ("active", 1, "sub_1"), MemberButton.ALLOWED),
+        (E.CANCEL, ("cancelling", 1, "sub_1"), MemberButton.ALLOWED),
+        (E.CANCEL, ("active", 1, None), MemberButton.REFUSED),
+        (E.CANCEL, ("inactive", None, None), MemberButton.NO_SUBSCRIPTION),
+        (E.RESUME, ("cancelling", 1, "sub_1"), MemberButton.ALLOWED),
+        (E.RESUME, ("cancelling", 1, None), MemberButton.REFUSED),
+        (E.RESUME, ("inactive", 1, None), MemberButton.REFUSED),
+        (E.RESUME, ("inactive", 1, "sub_1"), MemberButton.REFUSED),
+        (E.RESUME, ("inactive", None, None), MemberButton.NO_SUBSCRIPTION),
+        (E.SIGN_UP, ("inactive", None, None), MemberButton.ALLOWED),
+        (E.SIGN_UP, ("active", None, None), MemberButton.REFUSED),
+        (E.SIGN_UP, ("inactive", None, "sub_1"), MemberButton.REFUSED),
+    ],
+)
+def test_what_a_members_button_does(event, columns, expected):
+    assert member_button(profile(*columns), event) is expected

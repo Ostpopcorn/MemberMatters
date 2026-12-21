@@ -1,6 +1,6 @@
 from django.db import models, transaction
 from django.utils import timezone
-from datetime import timedelta, datetime
+from datetime import timedelta
 from django.utils.translation import gettext
 from django.contrib.auth.models import (
     BaseUserManager,
@@ -12,6 +12,7 @@ from django.conf import settings
 from constance import config
 from api_general.models import DashboardCard, SiteSession
 from api_admin_tools.models import PaymentPlan
+from subscriptions.transitions import admin_heads_up
 import json
 import uuid
 import logging
@@ -478,7 +479,7 @@ class Profile(ExportModelOperationsMixin("profile"), models.Model):
         "Digital ID Token", default=uuid.uuid4, null=True, blank=True
     )
     digital_id_token_expire = models.DateTimeField(
-        editable=False, default=datetime.now, null=True, blank=True
+        editable=False, default=timezone.now, null=True, blank=True
     )
     created = models.DateTimeField(editable=False)
     modified = models.DateTimeField()
@@ -1111,6 +1112,7 @@ class Profile(ExportModelOperationsMixin("profile"), models.Model):
         Returns a user's profile with a basic amount of info.
         :return: {}
         """
+        heads_up = admin_heads_up(self)
         return {
             "id": self.user.id,
             "admin": self.user.is_staff,
@@ -1141,6 +1143,7 @@ class Profile(ExportModelOperationsMixin("profile"), models.Model):
                 "last4": self.stripe_card_last_digits,
             },
             "subscriptionStatus": self.subscription_status,
+            "billingHeadsUp": heads_up.value if heads_up else None,
             "stateLocked": self.state_locked,
             "adminDisabledAccess": self.admin_disabled_access,
         }

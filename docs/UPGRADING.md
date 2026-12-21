@@ -77,11 +77,34 @@ If the new version doesn't work for you, go back to the image you kept in step 3
 
 ## Upgrading from 4.0
 
+### Move your Stripe webhook endpoint to a supported API version
+
+This release only accepts Stripe webhook events in Stripe's clover and dahlia releases: API versions ending in `.clover` or `.dahlia`. Events in any other version are rejected, so payments, renewals and cancellations from Stripe stop being processed, and the portal emails `EMAIL_ADMIN` about it. Its own requests to Stripe now use API version 2025-09-30.clover.
+
+If you take payments through Stripe, check the API version on your webhook endpoint's page in the Stripe dashboard. If it ends in `.clover` or `.dahlia`, there is nothing to do. Otherwise, do this on 4.0, before you upgrade. 4.0 already reads events in these versions, so no payment is missed while you switch:
+
+1. Create a new endpoint in version 2025-09-30.clover, as described in [Webhook endpoint API version](/docs/POST_INSTALL_STEPS.md#webhook-endpoint-api-version).
+2. Put the new endpoint's signing secret in `STRIPE_WEBHOOK_SECRET`, under Constance → Config in the Django admin.
+3. Delete the old endpoint in the Stripe dashboard. Until then Stripe sends every event to both, and the old endpoint's deliveries fail the signature check.
+
+An endpoint's version can't be changed, which is why this takes a new endpoint with a new signing secret.
+
 ### Subscriptions get a table of their own
 
-Each member's subscriptions are now recorded in a table of their own, beside the billing fields on the member's profile, which work as before. A migration fills the table from those fields when the new version first starts. Nothing changes for members or in Stripe.
+Each member's subscriptions are now recorded in a table of their own, beside the billing fields on the member's profile, which work as before. A migration fills the table from those fields when the new version first starts. Nothing changes in Stripe, or for members whose billing fields agree with each other.
 
-If you go back to the previous version without restoring your backup, it keeps writing only the profile fields. After you move to the new version again, bring the table up to date once:
+A member whose billing fields don't agree, such as a plan or status without a Stripe subscription, or an inactive status that still names one, is treated differently. The [billing integrity check](/docs/POST_INSTALL_STEPS.md#billing-integrity-check) reports each such member.
+
+- The membership page doesn't let them sign up, cancel or resume, and asks them to contact you instead. Before, resuming or signing up could quietly start another Stripe subscription, and cancelling failed with an error.
+- "Make Member" and "Cancel membership" on the member's admin page still work, and their dialogs warn that the billing fields stay inconsistent until they're corrected in the Django admin.
+
+A plan or tier that members are on, or have been on, can no longer be deleted, because their subscription history refers to it. The admin page says so; hide the plan or tier from new signups instead. For the same reason, the Django admin no longer deletes a member who has had a subscription: it says you have no permission to delete their subscriptions.
+
+"Cancel membership" on the member's admin page now says when Stripe refused the cancel. Before, the dialog closed as if it had worked, and the member stayed active.
+
+Going back to the previous version needs your backup restored, as [Going back](#going-back-to-the-previous-version) describes. The previous version doesn't know about the subscription table: on the upgraded database it can't delete a member, or a plan or tier that members have been on, and it writes only the profile fields.
+
+If you went back without restoring your backup anyway, bring the table up to date once after you move to the new version again:
 
 ```bash
 docker exec membermatters python3 manage.py adopt_billing_columns

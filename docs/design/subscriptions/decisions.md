@@ -9,10 +9,14 @@ it. The git history dates each one.
 
 ## The model
 
-**D1. One row per subscription, kept as history.** A member who comes back, or who
-moves to another payment method, gets a new `Subscription` row. The old row keeps
-its state and, from phase 1b, its payments. `cancelled` is final: a cancelled
-subscription never becomes live again.
+**D1. One row per subscription, kept as history.** A subscription is one payer
+paying for one tier, from start to end. A member who comes back, moves to another
+tier, or moves to another payment provider gets a new `Subscription` row. A new
+price within the same tier, or a switch between card and invoice with the same
+provider, changes the row instead (D17). The old row keeps its state and, from
+phase 1b, its payments. `cancelled` is final: a cancelled subscription never
+becomes live again. Rows are never deleted, and neither is a member who has any:
+the Django admin refuses to delete them.
 
 Reason: MemberMatters' own clock, households and two tiers all read a member's past
 subscriptions, so a row is never overwritten with a later one.
@@ -22,6 +26,26 @@ Which subscription gives a member access is a separate pointer, added with
 households. The pointer is a unique nullable one-to-one column: MySQL, which
 MemberMatters supports, ignores partial unique indexes, and a unique column keeps
 one current subscription per member on every supported database.
+
+**D17. A subscription is for a tier; its plan is the price it bills now.** Each
+part owns one thing:
+
+| Part | Owns | Changes |
+| --- | --- | --- |
+| Tier (`MemberTier`, a Stripe product) | What a subscription is for: today, a membership. | A subscription's tier never changes. |
+| Plan (`PaymentPlan`, a Stripe price) | What is paid and how often: amount, currency and interval. | Fixed once a subscription has used it: a new price is a new plan. Lands with changing a price, after phase 4; until then an admin can still edit a plan's cost. |
+| Subscription | Who pays, for which tier, at which plan now, its state and its dates. | Its plan can change to another plan of the same tier. |
+| Payment | One invoice: its amount, and the plan it was paid under. | Final once paid or void. From phase 1b. |
+
+The tier is the current plan's tier, so the rule needs no column of its own. While
+the Profile columns are read, adoption follows it: a plan of the same tier updates
+the current subscription in place, and a plan of another tier ends it and starts a
+new one with the same Stripe subscription. Lands in phase 1a, with D4.
+
+Reason: Stripe prices can't be changed, only replaced, and a member whose price
+changes is still on the same subscription. The tier keeps the subscription's
+identity; the plan on each payment keeps the history of what was paid at which
+price. When subscriptions cover more than membership, the tier becomes a product.
 
 ## Coexistence with the Profile columns
 
@@ -38,7 +62,9 @@ them working unchanged until phase 3 moves them.
 **D4. While the columns are read, they are authoritative.** Before every change, the
 writer brings the member's rows in line with the columns. That takes in members from
 before the table, edits made in the Django admin, and writes by older code after a
-rollback.
+rollback. A cancelled row is never changed to match: columns that differ from it
+start a new row (D1, D9). A live current subscription also takes the billing
+method on the Profile, which code from before the table writes there.
 
 **D5. While the columns are read, the rows hold nothing the columns cannot
 express.** Before phase 4, a change is allowed only if it is one of these kinds:
@@ -76,7 +102,7 @@ Stripe subscription ID exists says nothing about whether cancel or resume is the
 right command. A member or admin command that acts on an existing subscription
 calls Stripe with its ID, so without one the command is refused as a data error,
 which the billing check reports. A missing plan is an error. Lands in phase 1a,
-with D7.
+with D7. For an admin's cancel, D16 replaces this.
 
 This changes what members and admins see only where the columns are
 inconsistent:
@@ -85,8 +111,34 @@ inconsistent:
   new Stripe subscription.
 - An admin's cancel of a member whose columns name a plan or a live status but no
   Stripe ID is refused. It used to deactivate the member and leave the columns.
+  *Reversed by D16.*
 - A member whose columns name a plan, a Stripe subscription or a live status cannot
   sign up. Only the plan used to block a signup.
+
+**D16. An admin's Make Member and Cancel membership work whatever the billing
+columns say, unless Stripe refuses.** Where the columns are inconsistent, each
+button still acts:
+
+- Make Member changes access only: it activates the member and leaves the columns
+  and rows as they are.
+- Cancel membership without a Stripe ID deactivates the member and leaves the
+  columns and rows as they are. This replaces D8's rule that refused it.
+- Cancel membership where the columns say inactive but still name a Stripe
+  subscription acts on that subscription, as for any member with a Stripe ID. If
+  Stripe refuses, for instance because the subscription has already ended,
+  nothing changes, and the admin is told that the cancel failed and to correct
+  the columns in the Django admin before cancelling again.
+
+Where the button's result leaves the columns inconsistent, its dialog warns the
+admin that the billing check will keep reporting the member until the columns are
+corrected in the Django admin. A member's own commands stay refused (D8). This
+lasts until MemberMatters' own clock adds a subscription type for manual payments;
+from then on Make Member starts a manual subscription instead, and the warnings
+go.
+
+Reason: admins need the buttons to work on inconsistent data, to keep their
+flexibility. The billing check, not a refusal, makes sure the inconsistency gets
+fixed.
 
 **D9. An event that would make a cancelled current subscription live starts a new
 subscription.** That is a payment, a member's cancel, and an admin's cancel at
