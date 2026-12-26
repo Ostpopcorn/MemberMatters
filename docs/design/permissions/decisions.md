@@ -141,10 +141,13 @@ Without a block, everyone whose door was taken away would get it back in the upg
 Some of the blocks will be members who were merely missed when the default was switched
 on, which is why an admin reviews the list.
 
-**P15. The new app is not called `group`.**
+**P15. It lives in the existing `access` and `api_access` apps.** The tables and the
+function that decides are in `access`, and the endpoints in `api_access`. There is no
+new app.
 
-Reason: that name belongs to an app whose model was removed but whose migrations every
-installation has already run.
+Reason: devices, their logs and the endpoints for giving access are already divided this
+way, and PR #72 adds to the same two apps. The empty `group` app can't be reused: its
+model was removed, but every installation has already run its migrations.
 
 ## Superusers
 
