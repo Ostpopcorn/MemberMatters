@@ -338,6 +338,77 @@ A change made in the Django admin has to reach the doors as well. Today only the
 portal's own code sends a door its new list, so saving a grant, a block or a group must
 do it, wherever it is saved from.
 
+## API
+
+Today's addresses stay. What changes is who may call each one and what some of them
+return, and four endpoints are added for groups.
+
+### What changes
+
+| Endpoint | Today | After | Step |
+| --- | --- | --- | --- |
+| Everything under `/api/admin/` | Any staff member | One permission each, as listed under Portal permissions | 4 |
+| `GET /api/access/permissions/` | Yes or no for each device; ignores pauses | The same answer the device would give; from step 3 also the reason | 2, 3 |
+| `PUT /api/access/doors/<id>/authorise/<member>/` | Adds the door; empty reply | Lifts a block, gives access if it is still needed, and returns the result | 3 |
+| `PUT /api/access/doors/<id>/revoke/<member>/` | Removes the door; empty reply | Removes access given by hand. If the member still has access another way, it also blocks them. Returns the result. | 3 |
+| `PUT /api/admin/doors/<id>/` | `defaultAccess` rewrites every member's access | `defaultAccess` adds or removes one grant, and only superusers can change it | 3 |
+| `GET /api/profile/` | `permissions` holds only `staff` | Also lists the member's permissions | 4 |
+| Last Seen, Recent Swipes, member names and statistics | Any account. Settings can turn off Last Seen, Recent Swipes and the statistics graphs, but not the names. | Active members and staff only; from step 4 the matching `view.*` permission | 1, 4 |
+| `GET /api/config/` | Sends the webcam addresses to everyone | Sends them only to members with `view.webcams`. The settings that permissions replace are left out. | 4 |
+
+Interlocks work like doors, with one difference: a trainer can only remove access given
+by hand, and never blocks anyone. The trainer endpoints from PR #72 keep their
+addresses.
+
+`GET /api/admin/members/<member>/access/` returns the same kind of list to an admin. As
+today, it ignores an inactive membership, so the admin sees what the member would get
+back. One device in a list:
+
+```json
+{
+  "id": 3,
+  "name": "Front door",
+  "access": false,
+  "locked_out": false,
+  "offline": false,
+  "reason": {"code": "outside_hours", "group": "Daytime access", "opensAt": "16:00"}
+}
+```
+
+Only `reason` is new. It holds a code instead of a sentence, so that the portal can
+translate it. `opensAt` comes with schedules, in step 5.
+
+### What is added
+
+These come with step 3:
+
+| Endpoint | Does |
+| --- | --- |
+| `GET /api/access/groups/` | Lists the groups you may assign members to |
+| `GET /api/admin/members/<member>/groups/` | Shows a member's groups, and where each comes from |
+| `PUT /api/access/groups/<id>/members/<member>/` | Assigns a member, with an optional end date and note |
+| `DELETE /api/access/groups/<id>/members/<member>/` | Removes an assignment made by hand |
+
+Assigning to a group without the right to do so (P9, P10) gives a 403. Creating groups,
+linking products and setting schedules have no endpoints, because that is done in the
+Django admin at first (P18). Endpoints for guests come with the locker system.
+
+### What stays the same
+
+- **Devices** use the same messages, so doors and interlocks need no new firmware. A
+  cabinet with several locks on one controller would.
+- **API keys** open the same endpoints as today.
+- **Device control** keeps its addresses: bump, lock, unlock, reboot and sync.
+
+### Scripts that use the API
+
+Fields are added, and `permissions.staff` stays until the portal and other known users
+have stopped reading it. Two things can break a script:
+
+- It signs in as staff and uses something that becomes superuser-only: site settings or
+  `defaultAccess`.
+- It reads a page's on/off setting, or the webcam addresses, from `/api/config/`.
+
 ## Steps
 
 The first two steps can start now; the rest follow once PR #55 is merged.
