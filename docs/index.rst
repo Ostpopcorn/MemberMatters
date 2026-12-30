@@ -12,6 +12,7 @@ Welcome to MemberMatters' documentation!
    :glob:
 
    *
+   design/permissions/*
 
 
 Indices and tables
