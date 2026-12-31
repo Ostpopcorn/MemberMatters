@@ -69,6 +69,7 @@ class StripeInvoice:
     billing_reason: Optional[str]
     paid_at: Optional[datetime]
     finalized_at: Optional[datetime] = None
+    voided_at: Optional[datetime] = None
 
 
 @dataclasses.dataclass(frozen=True)

@@ -9,6 +9,8 @@ from rest_framework.test import APIClient
 from integrity.models import IntegrityIssue, IntegrityRun, Severity, Source
 from tests.factories import PaymentPlanFactory, ProfileFactory
 
+from .conftest import record_first_payment
+
 pytestmark = pytest.mark.django_db
 
 STATUS = "/api/admin/billing/integrity/"
@@ -258,6 +260,7 @@ class TestMember:
             stripe_subscription_id="sub_anna",
             membership_plan=PaymentPlanFactory(),
         )
+        record_first_payment(profile)
         fake_stripe.add(
             "sub_anna", "cus_anna", profile.membership_plan.stripe_id, status="unpaid"
         )

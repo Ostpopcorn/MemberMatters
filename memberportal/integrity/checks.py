@@ -15,6 +15,7 @@ from typing import Callable
 
 from django.utils import timezone
 
+from api_billing.invoices import STATE_FOR_STATUS
 from subscriptions.models import Payment, Subscription
 from subscriptions.payments import derived_status
 
@@ -247,8 +248,14 @@ def paid_but_pending(ctx):
             action = "Unlock the member on their Profile tab when they should start."
         else:
             severity = Severity.CRITICAL
-            cause = "The invoice.paid webhook was missed or failed."
-            action = RESEND_HINT
+            cause = (
+                "The invoice.paid webhook was missed or failed, or it arrived "
+                "while the member was locked."
+            )
+            action = (
+                "If the member was locked, use Make Member on their Profile tab "
+                f"when they should start. Otherwise: {RESEND_HINT}"
+            )
         yield _finding(
             "paid_but_pending",
             local,
@@ -1012,7 +1019,29 @@ def derived_status_mismatch(ctx):
         )
         if derived == local.status:
             continue
-        if not local.payments:
+        severity = Severity.CRITICAL
+        message = f"Payments say {derived}, the status says {local.status}"
+        if (
+            derived == "active"
+            and local.status == "pending"
+            and local.state_locked
+            and local.member_state != "active"
+        ):
+            # Expected: the lock holds the payment, as the webhook decides.
+            severity = Severity.INFO
+            message = "Paid, held while the member is locked"
+            cause = "The member was locked when they paid, so they stay pending."
+            action = (
+                "Unlock the member and use Make Member on their Profile tab when "
+                "they should start."
+            )
+        elif derived == "active" and local.status == "pending":
+            cause = (
+                "The member was locked when they paid and has been unlocked "
+                "since, or the payment was filled in after its webhook was missed."
+            )
+            action = "Use Make Member on their Profile tab when they should start."
+        elif not local.payments:
             cause = (
                 "No payment is recorded for this subscription, so it reads as "
                 "an invoice signup not yet paid. The payments from before "
@@ -1035,8 +1064,8 @@ def derived_status_mismatch(ctx):
         yield _finding(
             "derived_status_mismatch",
             local,
-            Severity.CRITICAL,
-            f"Payments say {derived}, the status says {local.status}",
+            severity,
+            message,
             subscription_pk=local.subscription_pk,
             mm=(
                 f"status {_status_text(local)}; {len(local.payments)} payments, "
@@ -1085,28 +1114,44 @@ def first_payment_mismatch(ctx):
         )
 
 
-def open_invoice_not_recorded(ctx):
+def _unrecorded_invoice(ctx, local, subscription):
+    """Stripe's latest invoice of the subscription and the payment recorded for
+    it, if any, when that payment doesn't say what the invoice says."""
+    invoice = subscription.latest_invoice
+    expected = STATE_FOR_STATUS.get(invoice.status) if invoice is not None else None
+    if expected is None:
+        # No invoice, or a draft, which isn't recorded.
+        return None
+    changed = [
+        moment
+        for moment in (invoice.finalized_at, invoice.paid_at, invoice.voided_at)
+        if moment is not None
+    ]
+    if changed and max(changed) > ctx.now - ctx.settle:
+        # Its webhook may still be on its way.
+        return None
+    recorded = next((p for p in local.payments if p.external_ref == invoice.id), None)
+    if recorded is None and expected == Payment.State.VOID:
+        # Never asked for as far as MemberMatters knows, so nothing is missing.
+        return None
+    if recorded is not None and recorded.state == expected:
+        return None
+    return invoice, recorded
+
+
+def invoice_not_recorded(ctx):
     for local, subscription in _tracked(ctx):
         if subscription is None:
             continue
-        invoice = subscription.latest_invoice
-        if invoice is None or invoice.status != "open":
+        unrecorded = _unrecorded_invoice(ctx, local, subscription)
+        if unrecorded is None:
             continue
-        if invoice.finalized_at is not None and invoice.finalized_at > (
-            ctx.now - ctx.settle
-        ):
-            # Its invoice.finalized webhook may still be on its way.
-            continue
-        recorded = next(
-            (p for p in local.payments if p.external_ref == invoice.id), None
-        )
-        if recorded is not None and recorded.state == Payment.State.UNPAID:
-            continue
+        invoice, recorded = unrecorded
         yield _finding(
-            "open_invoice_not_recorded",
+            "invoice_not_recorded",
             local,
             Severity.WARNING,
-            "Open invoice in Stripe, not recorded as unpaid",
+            "Latest invoice in Stripe isn't recorded as it is",
             subscription_pk=local.subscription_pk,
             payment_pk=recorded.pk if recorded is not None else None,
             stripe_ref=invoice.id,
@@ -1115,21 +1160,60 @@ def open_invoice_not_recorded(ctx):
                 if recorded is None
                 else f"invoice {invoice.id} recorded as {recorded.state}"
             ),
-            stripe=f"invoice {invoice.id} open",
+            stripe=f"invoice {invoice.id} {invoice.status}",
             cause=(
-                "The invoice.finalized webhook was missed, or the endpoint doesn't "
-                "send it."
+                "An invoice webhook was missed, the endpoint doesn't send it, or "
+                "the payments from before MemberMatters recorded them haven't "
+                "been filled in."
             ),
             action=(
-                "Check that the webhook endpoint sends invoice.finalized. "
+                "Check that the webhook endpoint sends every event it needs. "
                 f"{BACKFILL_HINT}"
+            ),
+        )
+
+
+def no_paid_payment(ctx):
+    """A running subscription with nothing recorded as paid, where the status
+    doesn't show it: derived_status() counts a card member as active without
+    looking at payments, and a cancelling member as cancelling."""
+    for local, subscription in _tracked(ctx):
+        if subscription is None or local.paid:
+            continue
+        if local.status not in ("active", "cancelling"):
+            continue
+        if local.billing_method == "invoice" and (
+            # An active one is derived_status_mismatch's to report, and one
+            # cancelled before it was ever paid is no mistake.
+            local.status == "active"
+            or local.member_state != "active"
+        ):
+            continue
+        if _unrecorded_invoice(ctx, local, subscription) is not None:
+            # Reported by invoice_not_recorded, with the same remedy.
+            continue
+        yield _finding(
+            "no_paid_payment",
+            local,
+            Severity.WARNING,
+            "Running subscription with no paid payment recorded",
+            subscription_pk=local.subscription_pk,
+            mm=f"{_status_text(local)}; {len(local.payments)} payments, none paid",
+            stripe=f"{subscription.id} is {subscription.status}",
+            cause=(
+                "The payments from before MemberMatters recorded them haven't "
+                "been filled in, or the first payment never went through."
+            ),
+            action=(
+                f"{BACKFILL_HINT} If that finds no paid invoice, check the "
+                "subscription in Stripe."
             ),
         )
 
 
 # Run against the Subscription table while the portal acts on the Profile
 # columns. They compare the table with the columns and with itself, and its
-# payments with the status and with Stripe's open invoices. The Stripe checks
+# payments with the status and with Stripe's latest invoices. The Stripe checks
 # of the columns aren't repeated.
 SUBSCRIPTION_TABLE_CHECKS = (
     Check("mirror_mismatch", mirror_mismatch),
@@ -1142,7 +1226,10 @@ SUBSCRIPTION_TABLE_CHECKS = (
     # nothing for every member first.
     Check("derived_status_mismatch", derived_status_mismatch),
     Check("first_payment_mismatch", first_payment_mismatch),
-    Check("open_invoice_not_recorded", open_invoice_not_recorded, (SUBSCRIPTIONS,)),
+    # Whether the payments that is derived from are all there. The gate needs
+    # these clean too, as missing payments can go unseen by the check above.
+    Check("invoice_not_recorded", invoice_not_recorded, (SUBSCRIPTIONS,)),
+    Check("no_paid_payment", no_paid_payment, (SUBSCRIPTIONS,)),
 )
 
 

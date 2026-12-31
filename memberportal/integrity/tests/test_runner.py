@@ -17,12 +17,13 @@ from integrity.store import issue_key
 from profile.models import Profile
 from tests.factories import PaymentPlanFactory, ProfileFactory
 
-from .conftest import ADMIN_ADDRESS, admin_mail
+from .conftest import ADMIN_ADDRESS, admin_mail, record_first_payment
 
 pytestmark = pytest.mark.django_db
 
 
 def member(subscription_id="sub_anna", customer="cus_anna", **overrides):
+    """A member whose first payment is recorded."""
     values = {
         "state": "active",
         "subscription_status": "active",
@@ -32,7 +33,10 @@ def member(subscription_id="sub_anna", customer="cus_anna", **overrides):
         "membership_plan": PaymentPlanFactory(),
     }
     values.update(overrides)
-    return ProfileFactory(**values)
+    profile = ProfileFactory(**values)
+    if profile.current_subscription is not None:
+        record_first_payment(profile)
+    return profile
 
 
 def run():

@@ -11,6 +11,8 @@ import stripe
 from constance.test import override_config
 
 from api_admin_tools.models import PaymentPlan
+from membermatters.dates import from_unix
+from subscriptions.models import Payment
 
 ADMIN_ADDRESS = "admin@example.com"
 SITE_URL = "https://portal.example.org"
@@ -69,6 +71,22 @@ def stripe_subscription(
         },
         "latest_invoice": latest_invoice,
     }
+
+
+def record_first_payment(profile):
+    """Record the paid invoice stripe_subscription() gives the member's
+    subscription, as its webhook would have."""
+    paid_at = from_unix(LONG_AGO)
+    profile.subscription_first_created = paid_at
+    profile.save(update_fields=["subscription_first_created"])
+    return Payment.objects.create(
+        subscription=profile.current_subscription,
+        state=Payment.State.PAID,
+        amount_cents=5500,
+        currency="sek",
+        external_ref=f"in_{profile.stripe_subscription_id}",
+        paid_at=paid_at,
+    )
 
 
 def _missing(kind, object_id):

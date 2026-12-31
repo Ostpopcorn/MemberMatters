@@ -8,21 +8,37 @@ import pytest
 
 from integrity import runner
 from integrity.checks import SUBSCRIPTION_TABLE_CHECKS, run_checks
+from integrity.data import LocalPayment
 from integrity.models import IntegrityIssue, IntegrityRun, Severity, Source
 from integrity.sources import SubscriptionSource
 from profile.models import Profile
 from subscriptions.models import Subscription
 from tests.factories import PaymentPlanFactory, ProfileFactory
 
-from .test_checks import context, local
+from .conftest import record_first_payment
+from .test_checks import PAID, context, local
 
 pytestmark = pytest.mark.django_db
 
 
 def table_local(**overrides):
-    """A member as the table source reads them, columns agreeing."""
+    """A member as the table source reads them, columns agreeing and Stripe's
+    latest invoice recorded."""
     columns = local()
-    values = dict(subscription_pk=7, subscription_state="active", mirror=columns)
+    payment = LocalPayment(
+        pk=1,
+        external_ref=PAID.id,
+        state="paid",
+        amount_cents=5500,
+        currency="sek",
+        paid_at=PAID.paid_at,
+    )
+    values = dict(
+        subscription_pk=7,
+        subscription_state="active",
+        mirror=columns,
+        payments=(payment,),
+    )
     values.update(overrides)
     return dataclasses.replace(columns, **values)
 
@@ -148,6 +164,7 @@ class TestRun:
         self, billing_on, fake_stripe
     ):
         profile = member()
+        record_first_payment(profile)
         fake_stripe.add("sub_anna", "cus_anna", profile.membership_plan.stripe_id)
 
         assert self.run().status == IntegrityRun.Status.COMPLETE
@@ -155,6 +172,7 @@ class TestRun:
 
     def test_stripe_drift_is_reported_once(self, billing_on, fake_stripe):
         profile = member()
+        record_first_payment(profile)
         fake_stripe.add(
             "sub_anna", "cus_anna", profile.membership_plan.stripe_id, status="unpaid"
         )

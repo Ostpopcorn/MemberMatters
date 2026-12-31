@@ -1,5 +1,5 @@
 """The checks on payments, run with the Subscription table: each payment on its
-own, the status derived from them, and Stripe's open invoices."""
+own, the status derived from them, and Stripe's latest invoices."""
 
 import dataclasses
 from datetime import datetime, timedelta
@@ -63,16 +63,16 @@ def findings(*locals_, subs=None):
     return {name: found for (_source, name), found in results.findings.items() if found}
 
 
-def open_invoice(finalized_at=NOW - timedelta(days=3)):
-    return sub(
-        latest_invoice=StripeInvoice(
-            id="in_open",
-            status="open",
-            billing_reason="subscription_cycle",
-            paid_at=None,
-            finalized_at=finalized_at,
-        )
+def latest_invoice(status="open", **fields):
+    values = dict(
+        id="in_latest",
+        status=status,
+        billing_reason="subscription_cycle",
+        paid_at=None,
+        finalized_at=NOW - timedelta(days=3),
     )
+    values.update(fields)
+    return sub(latest_invoice=StripeInvoice(**values))
 
 
 def test_a_member_whose_payments_agree_trips_nothing():
@@ -155,6 +155,23 @@ class TestDerivedStatus:
         [finding] = findings(member)["derived_status_mismatch"]
 
         assert finding.extra["derived"] == "active"
+        assert finding.severity == Severity.CRITICAL
+        assert "Make Member" in finding.action
+
+    def test_a_payment_held_by_a_lock_is_expected(self):
+        columns = local(status="pending", member_state="noob", state_locked=True)
+        member = table_local(
+            status="pending",
+            billing_method="invoice",
+            member_state="noob",
+            state_locked=True,
+            mirror=columns,
+        )
+
+        [finding] = findings(member)["derived_status_mismatch"]
+
+        assert finding.severity == Severity.INFO
+        assert finding.extra["derived"] == "active"
 
     def test_a_member_with_no_subscription_is_not_judged(self):
         member = table_local(
@@ -186,39 +203,128 @@ class TestFirstPayment:
         assert "first_payment_mismatch" not in findings(member)
 
 
-class TestOpenInvoices:
-    def test_an_open_invoice_not_recorded(self):
-        [finding] = findings(table_local(), subs=[open_invoice()])[
-            "open_invoice_not_recorded"
+class TestLatestInvoice:
+    def recorded(self, state):
+        paid_at = FEB if state == "paid" else None
+        return table_local(
+            payments=(
+                paid(),
+                paid(
+                    pk=2,
+                    ref="in_latest",
+                    state=state,
+                    paid_at=paid_at,
+                    start=FEB,
+                    end=MAR,
+                ),
+            )
+        )
+
+    @pytest.mark.parametrize("status", ["open", "paid", "uncollectible"])
+    def test_not_recorded(self, status):
+        [finding] = findings(table_local(), subs=[latest_invoice(status)])[
+            "invoice_not_recorded"
         ]
 
         assert finding.severity == Severity.WARNING
-        assert finding.stripe_ref == "in_open"
-        assert finding.mm == "invoice in_open not recorded"
+        assert finding.stripe_ref == "in_latest"
+        assert finding.mm == "invoice in_latest not recorded"
+        assert finding.stripe == f"invoice in_latest {status}"
 
-    def test_recorded_as_unpaid_agrees(self):
-        unpaid = paid(
-            pk=2, ref="in_open", state="unpaid", paid_at=None, start=FEB, end=MAR
-        )
+    @pytest.mark.parametrize("status", ["void", "draft", None])
+    def test_nothing_missing_to_record(self, status):
+        assert findings(table_local(), subs=[latest_invoice(status)]) == {}
 
-        member = table_local(payments=(paid(), unpaid))
+    @pytest.mark.parametrize(
+        "status, state",
+        [
+            ("open", "unpaid"),
+            ("uncollectible", "unpaid"),
+            ("paid", "paid"),
+            ("void", "void"),
+        ],
+    )
+    def test_recorded_as_it_is_agrees(self, status, state):
+        assert findings(self.recorded(state), subs=[latest_invoice(status)]) == {}
 
-        assert findings(member, subs=[open_invoice()]) == {}
-
-    def test_recorded_as_paid_disagrees(self):
-        recorded = paid(pk=2, ref="in_open", start=FEB, end=MAR)
-
-        [finding] = findings(
-            table_local(payments=(paid(), recorded)), subs=[open_invoice()]
-        )["open_invoice_not_recorded"]
+    @pytest.mark.parametrize(
+        "status, state", [("open", "paid"), ("paid", "unpaid"), ("void", "unpaid")]
+    )
+    def test_recorded_as_something_else_disagrees(self, status, state):
+        [finding] = findings(self.recorded(state), subs=[latest_invoice(status)])[
+            "invoice_not_recorded"
+        ]
 
         assert finding.payment_pk == 2
-        assert finding.mm == "invoice in_open recorded as paid"
+        assert finding.mm == f"invoice in_latest recorded as {state}"
 
-    def test_a_just_issued_invoice_waits_for_its_webhook(self):
-        recent = open_invoice(finalized_at=NOW - timedelta(minutes=5))
+    @pytest.mark.parametrize(
+        "status, moment",
+        [("open", "finalized_at"), ("paid", "paid_at"), ("void", "voided_at")],
+    )
+    def test_a_recent_change_waits_for_its_webhook(self, status, moment):
+        recent = latest_invoice(status, **{moment: NOW - timedelta(minutes=5)})
 
-        assert "open_invoice_not_recorded" not in findings(table_local(), subs=[recent])
+        assert "invoice_not_recorded" not in findings(
+            self.recorded("unpaid" if status != "open" else "paid"), subs=[recent]
+        )
+
+
+class TestNoPaidPayment:
+    # A renewal being drawn up, which isn't recorded and so says nothing.
+    DRAFT = [latest_invoice("draft")]
+
+    def unpaid(self, **overrides):
+        columns = {
+            name: value
+            for name, value in overrides.items()
+            if name in ("status", "billing_method", "member_state")
+        }
+        values = dict(payments=(), first_paid_at=None, mirror=local(**columns))
+        return table_local(**{**values, **overrides})
+
+    @pytest.mark.parametrize("status", ["active", "cancelling"])
+    def test_a_card_member_without_payments(self, status):
+        member = self.unpaid(status=status, subscription_state=status)
+
+        found = findings(member, subs=self.DRAFT)
+
+        assert "derived_status_mismatch" not in found
+        [finding] = found["no_paid_payment"]
+        assert finding.severity == Severity.WARNING
+        assert "backfill_billing_history" in finding.action
+
+    def test_an_active_invoice_member_is_reported_once(self):
+        found = findings(self.unpaid(billing_method="invoice"), subs=self.DRAFT)
+
+        assert "derived_status_mismatch" in found
+        assert "no_paid_payment" not in found
+
+    @pytest.mark.parametrize("member_state, reported", [("active", 1), ("noob", 0)])
+    def test_a_cancelling_invoice_member(self, member_state, reported):
+        """One who never got in cancelled before paying, which is no mistake."""
+        member = self.unpaid(
+            status="cancelling",
+            subscription_state="cancelling",
+            billing_method="invoice",
+            member_state=member_state,
+        )
+
+        assert (
+            len(findings(member, subs=self.DRAFT).get("no_paid_payment", []))
+            == reported
+        )
+
+    def test_a_pending_signup_has_nothing_to_show(self):
+        member = self.unpaid(status="pending", billing_method="invoice")
+
+        assert findings(member, subs=self.DRAFT) == {}
+
+    def test_left_to_the_latest_invoice_when_that_is_missing(self):
+        found = findings(self.unpaid(), subs=[latest_invoice("paid")])
+
+        assert "invoice_not_recorded" in found
+        assert "no_paid_payment" not in found
 
 
 @pytest.mark.django_db

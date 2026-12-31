@@ -66,6 +66,7 @@ def parse_subscription(data):
             billing_reason=invoice.get("billing_reason"),
             paid_at=_when(transitions.get("paid_at")),
             finalized_at=_when(transitions.get("finalized_at")),
+            voided_at=_when(transitions.get("voided_at")),
         )
 
     return StripeSubscription(
