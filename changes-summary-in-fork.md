@@ -79,7 +79,8 @@
   from before, read from Stripe at the billing check's rate limit; `--history`
   also adds ended Stripe subscriptions as history.
 - The billing integrity check reports payments that look wrong or disagree with
-  Stripe's open invoices, and members whose status the payments don't explain.
+  Stripe's latest invoices, running subscriptions with no paid payment, and
+  members whose status the payments don't explain.
   Once that finds nothing for two weeks, the status will be derived from payments.
 
 ## Membership signup & lifecycle rework

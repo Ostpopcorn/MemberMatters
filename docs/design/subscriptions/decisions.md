@@ -120,7 +120,9 @@ columns say, unless Stripe refuses.** Where the columns are inconsistent, each
 button still acts:
 
 - Make Member changes access only: it activates the member and leaves the columns
-  and rows as they are.
+  and rows as they are. The one exception is a payment that was held because the
+  member was locked when they paid: it takes effect, and the status becomes
+  `active` (D21).
 - Cancel membership without a Stripe ID deactivates the member and leaves the
   columns and rows as they are. This replaces D8's rule that refused it.
 - Cancel membership where the columns say inactive but still name a Stripe
@@ -179,8 +181,9 @@ are final: a report of another state leaves them, and the amount and date they
 were paid with, as they are. A payment records the plan it was paid under: the
 plan whose Stripe price the invoice's subscription line charges. It is set once,
 when it is first known, and never changed, so a plan the member moves to later
-leaves their past payments alone. Recording a payment changes no subscription and
-no Profile column.
+leaves their past payments alone. It belongs to the subscription that was current
+when the invoice was raised. Recording a payment changes no subscription and no
+Profile column.
 
 Reason: webhooks arrive late, out of order and more than once, and the backfill
 reads the same invoices again. A final state that an older event could undo would
@@ -212,9 +215,17 @@ subscription is `pending` if it is billed by invoice and no payment for its Stri
 subscription has been paid, and `active` otherwise: a card is charged when the
 subscription is created, and Stripe ends a subscription that is never paid. The
 billing check's `derived_status_mismatch` compares the derived status with
-`legacy_status` every night. Once it has found nothing for two weeks of complete
-runs, the mirror writes the derived status, and `legacy_status` is kept one release
-more, for rollback, before it is dropped.
+`legacy_status` every night. A card member is `active` whatever the payments say, so
+that check alone doesn't show that payments are missing; `invoice_not_recorded` and
+`no_paid_payment` do. Once all three have passed for two weeks of complete runs, the
+mirror writes the derived status, and `legacy_status` is kept one release more, for
+rollback, before it is dropped.
+
+The status says what a member has signed up and paid for; a lock says whether they
+get in. So a member who pays while locked is `active` by their payments. Until the
+switch they stay `pending`, as before, and the check lists them as information,
+which doesn't count against the two weeks. An invoice signup that is cancelled and
+resumed before it was ever paid goes back to `pending`.
 
 Reason: this is the one change in phase 1 to how the columns' values are worked
 out. The gate gives evidence that it changes none of them.

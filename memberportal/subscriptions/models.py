@@ -97,8 +97,8 @@ class Payment(models.Model):
         STRIPE = "stripe", "Stripe"
 
     id = models.AutoField(primary_key=True)
-    # Deleted with the subscription, as the subscription is with its payer.
-    # Stripe keeps its own record of every invoice.
+    # Kept as the subscription's history: the Django admin refuses to delete a
+    # member who has subscriptions, and so their payments.
     subscription = models.ForeignKey(
         Subscription, on_delete=models.CASCADE, related_name="payments"
     )

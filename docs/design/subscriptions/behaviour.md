@@ -58,7 +58,7 @@ a Stripe subscription. The billing check reports each one as
 | --- | --- | --- | --- | --- | --- |
 | Member signs up | Starts one: `active` (card) or `pending` (invoice) | Refused | Refused | Refused | Refused |
 | Member cancels | Refused | Ends it now: `cancelled` | `cancelling` | Stays `cancelling`; succeeds | A new subscription, `cancelling` (D9) |
-| Member resumes | Refused | Refused | Refused | `active` | Refused (D10) |
+| Member resumes | Refused | Refused | Refused | `active`, or `pending` for an invoice signup never paid | Refused (D10) |
 | Admin cancels at period end | Nothing to change; the member is deactivated | `cancelling` | `cancelling` | Stays `cancelling` | A new subscription, `cancelling` (D9) |
 | Admin cancels now | Nothing to change; the member is deactivated | `cancelled` | `cancelled` | `cancelled` | Ends it; no current subscription |
 | Stripe: invoice paid | Not current; admins are told about the payment | `active` | No change | No change | A new subscription, `active` (D9) |
@@ -142,7 +142,7 @@ subscription and no Profile column. *Implemented.*
 
 | Stripe reports | The payment |
 | --- | --- |
-| `invoice.finalized` | Recorded `unpaid`, with the amount due, the period its lines pay for and its due date. |
+| `invoice.finalized` | Recorded `unpaid`, with the amount due, the period its subscription lines pay for and its due date. |
 | `invoice.paid` | `paid`, with the amount paid and when. Recorded for a locked member too: the lock holds their state, not the record of their money. |
 | `invoice.payment_failed` | Stays `unpaid`. |
 | `invoice.voided` | `void`. |
@@ -154,10 +154,15 @@ Rules about payments:
 - **`paid` and `void` are final.** A report of another state, such as an older
   event delivered late, leaves the state, the amount and the payment date as they
   are. A replayed report changes nothing. *Implemented.*
-- **A payment stays with the subscription it was first recorded on.** When several
-  of a payer's subscriptions share one Stripe subscription (D9), an invoice belongs
-  to the one that was current when it was raised; a payment that makes a new row
-  replace a cancelled one belongs to the new row. *Implemented.*
+- **An invoice belongs to the subscription that was current when it was raised**,
+  when several of a payer's subscriptions share one Stripe subscription (D9, D17).
+  That holds for an invoice paid later too, even when paying it starts a new
+  subscription in place of a cancelled one. Webhooks and the backfill follow the
+  same rule, so the order they arrive in doesn't matter, and a payment stays with
+  the subscription it was first recorded on. *Implemented.*
+- **A one-off charge billed with a renewal doesn't count towards the period.** Its
+  line is dated when it was added. The period is that of the invoice's subscription
+  lines, or of all its lines if it has none. *Implemented.*
 - **Amounts are copied, in whole cents.** A later change to a plan's price leaves
   past payments alone. *Implemented.*
 - **A payment records the plan it was paid under**, found by the Stripe price on
@@ -165,12 +170,20 @@ Rules about payments:
   such as after a change of plan in the middle of a period, it is the price of the
   line whose period ends last, and a full line before a proration. A price that no
   plan has leaves the plan empty, and a later report fills it once the plan
-  exists. Once recorded, the plan never changes. *Implemented.*
+  exists. Once recorded, the plan never changes. *Implemented.* A price changed in
+  the Stripe dashboard isn't supported until changing a price is a feature (see
+  [target](target.md)): an invoice for only the difference can be recorded with no
+  plan or the old one. The billing check reports the member as `plan_mismatch`.
 - **The status follows from the state and the payments** (D21). `inactive` for a
   cancelled subscription, `cancelling` for a cancelling one, and for an active one
   `pending` if it is billed by invoice and no payment for its Stripe subscription
   has been paid, otherwise `active`. *Checked nightly;* the mirror writes it once
-  the check has found nothing for two weeks.
+  the checks have passed for two weeks.
+- **A payment made while the member is locked is held.** It is recorded as paid, and
+  the member stays `pending` until an admin unlocks them and uses Make Member, which
+  makes them `active`. The billing check lists a held payment as information.
+  *Implemented.* Once the status is derived, such a member is `active` at once: the
+  status says what they paid, and the lock still keeps them out.
 - **Payments and dates from before payments were recorded are filled in from
   Stripe** by `manage.py backfill_billing_history`, which adds only what the rows
   lack (D22). With `--history`, it also adds the payer's ended Stripe subscriptions
@@ -191,7 +204,7 @@ ended.
 | Member cancels a pending signup | The signup is cancelled. |
 | Admin cancels now | Deactivated. |
 | Admin cancels without a Stripe ID | Deactivated at once, at period end or now; the billing columns and rows are left as they are (D16). |
-| Admin makes member | Activated, unless locked; the billing columns and rows are left as they are (D16). |
+| Admin makes member | Activated, unless locked; the billing columns and rows are left as they are (D16), except that a payment held by a lock takes effect. |
 | Stripe: subscription deleted | Deactivated. A signup that never activated lapses, and the member is emailed. |
 | Cancelling at period end, resuming | No change until the subscription ends. |
 
@@ -219,7 +232,8 @@ Each rule names the billing check finding that reports a break of it.
 | A `paid` or `void` payment never changes state (D18). | None |
 | A paid payment has a payment date and an amount. | `payment_without_paid_date`, `payment_without_amount` (warning) |
 | A subscription's payments don't pay for the same time twice. | `overlapping_payments` (warning) |
-| Stripe's open invoice for a subscription is recorded as an unpaid payment. | `open_invoice_not_recorded` (warning) |
+| Stripe's latest invoice for a subscription is recorded, in the state Stripe has it in. | `invoice_not_recorded` (warning) |
+| A subscription that is running has a paid payment, unless it is a signup awaiting its first. | `derived_status_mismatch` (critical) for an active invoice member, otherwise `no_paid_payment` (warning) |
 | The status derived from the state and the payments is the recorded status (D21). | `derived_status_mismatch` (critical) |
 | `Profile.subscription_first_created` is the date of the member's earliest paid payment. | `first_payment_mismatch` (info) |
 
@@ -230,7 +244,7 @@ Decided rules the current code does not follow yet.
 | Rule | Current code | Lands in |
 | --- | --- | --- |
 | D13: "Become a member again" | Shows the plan picker without that wording | Before phase 2 |
-| D21: the mirror writes the status derived from payments, and `legacy_status` is dropped | The mirror copies `legacy_status` | Phase 1b, once `derived_status_mismatch` has found nothing for two weeks |
+| D21: the mirror writes the status derived from payments, and `legacy_status` is dropped | The mirror copies `legacy_status` | Phase 1b, once the checks D21 names have passed for two weeks |
 
 ## Out of scope
 

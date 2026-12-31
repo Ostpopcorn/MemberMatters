@@ -126,7 +126,9 @@ docker exec membermatters python3 manage.py backfill_billing_history
 
 Under docker compose, use `docker compose exec mm-webapp` in place of `docker exec membermatters`. It only reads Stripe, at most `BILLING_AUDIT_MAX_RPS` requests a second, and changes nothing for members. It is safe to run again. `--dry-run` counts what it would record and changes nothing, `--member <user ID>` fills in one member, and `--history` also adds each member's ended Stripe subscriptions as history, for one more Stripe request per member.
 
-Until you run it, the [billing integrity check](/docs/POST_INSTALL_STEPS.md#billing-integrity-check) reports each active invoice-billed member as "Payments say pending, the status says active", because no payment of theirs is recorded yet.
+Until you run it, the [billing integrity check](/docs/POST_INSTALL_STEPS.md#billing-integrity-check) reports each active invoice-billed member as "Payments say pending, the status says active", because no payment of theirs is recorded yet. Other members with a running subscription are reported as "Latest invoice in Stripe isn't recorded as it is" or "Running subscription with no paid payment recorded".
+
+If the database is busy, which happens with SQLite when something else writes at the same moment, the command tries a few times, then lists the subscription it couldn't save and goes on. Run it again to fill those in.
 
 ### Check the key the portal signs sign-ins with (django-oidc-provider 0.9)
 
