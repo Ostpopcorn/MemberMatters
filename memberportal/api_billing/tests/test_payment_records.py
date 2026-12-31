@@ -9,6 +9,7 @@ import pytest
 from api_billing.invoices import reported_payment
 from api_billing.models import ProcessedStripeEvent
 from profile.models import Profile
+from subscriptions import payments
 from subscriptions.models import Payment, Subscription
 from tests.factories import PaymentPlanFactory, ProfileFactory
 
@@ -286,20 +287,51 @@ class TestWebhooksRecordPayments:
         assert payment().state == Payment.State.PAID
         assert current(subscribed_member).legacy_status == "pending"
 
-    def test_a_payment_that_replaces_a_cancelled_subscription_belongs_to_the_new_one(
-        self, send
+    @pytest.mark.parametrize("finalized_first", [True, False])
+    def test_a_payment_stays_with_the_subscription_it_was_raised_for(
+        self, send, finalized_first
     ):
+        """Paying it starts a new subscription in place of the cancelled one
+        (D9), but the invoice is from before that."""
         profile = ProfileFactory(
             stripe_customer_id=CUSTOMER_ID,
             stripe_subscription_id=SUBSCRIPTION_ID,
             membership_plan=PaymentPlanFactory(),
         )
-        leftover = current(profile)
+        cancelled = current(profile)
 
+        if finalized_first:
+            send("invoice.finalized", stripe_invoice())
         send("invoice.paid", paid())
 
-        assert current(profile) != leftover
-        assert payment().subscription == current(profile)
+        assert current(profile) != cancelled
+        assert payment().subscription == cancelled
+        assert payment().state == Payment.State.PAID
+
+    @pytest.mark.parametrize(
+        "raised, index", [(JAN_1, 0), (FEB_1, 1)], ids=["before", "after"]
+    )
+    def test_an_invoice_belongs_to_the_subscription_current_when_it_was_raised(
+        self, send, subscribed_member, raised, index
+    ):
+        """Two rows share the Stripe subscription, as after a move to another
+        tier (D17). The backfill picks the same one."""
+        row = current(subscribed_member)
+        earlier = Subscription.objects.create(
+            payer=subscribed_member,
+            state=Subscription.State.CANCELLED,
+            legacy_status="inactive",
+            external_ref=SUBSCRIPTION_ID,
+            created=when(JAN_1 - 86400),
+        )
+        Subscription.objects.filter(pk=row.pk).update(created=when(JAN_15))
+
+        send("invoice.voided", stripe_invoice(status="void", created=raised))
+
+        assert payment().subscription == [earlier, row][index]
+        assert payment().subscription == payments.subscription_for(
+            subscribed_member, SUBSCRIPTION_ID, when(raised)
+        )
 
     def test_a_one_off_invoice_is_not_recorded(self, send, subscribed_member):
         send("invoice.finalized", stripe_invoice(subscription=None))

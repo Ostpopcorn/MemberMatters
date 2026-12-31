@@ -46,8 +46,9 @@ def subscription_for(payer, external_ref, at=None):
     """The payer's subscription a payment for `external_ref` belongs to.
 
     Several of a payer's subscriptions can share one provider id: a cancelled
-    subscription that became live again was replaced by a new row for the same
-    Stripe subscription (D9). A payment belongs to the latest of them created
+    subscription that became live again (D9), or one moved to another tier
+    (D17), was replaced by a new row for the same Stripe subscription. A
+    payment belongs to the latest of them created
     no later than `at`, or the earliest if all are later, as an adopted row is
     created long after the payments it took over. Without `at`, the latest.
     None if the payer has no subscription with that id.

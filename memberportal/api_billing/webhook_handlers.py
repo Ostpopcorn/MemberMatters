@@ -155,13 +155,18 @@ def record_payment(ctx, paid_at=None):
     subscription the invoice belongs to. Changes no subscription and no
     Profile column.
 
-    Looked up again rather than taken from the event's scope, because the
-    handler may have replaced the subscription with a new row for the same
-    Stripe subscription (D9); the payment belongs to the new one.
+    That is the one that was current when the invoice was raised, which need
+    not be the one the event acts on: several rows can share a Stripe
+    subscription (D9, D17). The backfill picks the same one, so the order the
+    two run in doesn't matter.
     """
-    subscription = named_subscription(ctx.event_type, ctx.data, ctx.profile)
     reported = reported_payment(ctx.data, paid_at=paid_at)
-    if subscription is None or reported is None:
+    if reported is None:
+        return None
+    subscription = payments.subscription_for(
+        ctx.profile, invoice_subscription_id(ctx.data), reported.created
+    )
+    if subscription is None:
         return None
     return payments.record(subscription, reported)
 
