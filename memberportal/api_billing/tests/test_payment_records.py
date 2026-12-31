@@ -8,7 +8,7 @@ import pytest
 
 from api_billing.invoices import reported_payment
 from api_billing.models import ProcessedStripeEvent
-from profile.models import Profile
+from profile.models import Profile, SignupTriggeredBy
 from subscriptions import payments
 from subscriptions.models import Payment, Subscription
 from tests.factories import PaymentPlanFactory, ProfileFactory
@@ -287,6 +287,31 @@ class TestWebhooksRecordPayments:
 
         assert payment().state == Payment.State.PAID
         assert current(subscribed_member).legacy_status == "pending"
+
+    def test_making_an_unlocked_member_a_member_settles_the_held_payment(
+        self, send, subscribed_member
+    ):
+        subscribed_member.set_state_locked(True)
+        send("invoice.paid", paid())
+        subscribed_member.set_state_locked(False)
+        # Unlocking alone changes no status: an admin decides when they start.
+        assert current(subscribed_member).legacy_status == "pending"
+
+        subscribed_member.complete_signup(SignupTriggeredBy.ADMIN_OVERRIDE_ACTIVATE)
+
+        stored = Profile.objects.get(pk=subscribed_member.pk)
+        assert (stored.state, stored.subscription_status) == ("active", "active")
+        assert stored.current_subscription.legacy_status == "active"
+
+    def test_making_an_unpaid_signup_a_member_leaves_it_pending(
+        self, send, subscribed_member
+    ):
+        send("invoice.finalized", stripe_invoice())
+
+        subscribed_member.complete_signup(SignupTriggeredBy.ADMIN_OVERRIDE_ACTIVATE)
+
+        stored = Profile.objects.get(pk=subscribed_member.pk)
+        assert (stored.state, stored.subscription_status) == ("active", "pending")
 
     @pytest.mark.parametrize("finalized_first", [True, False])
     def test_a_payment_stays_with_the_subscription_it_was_raised_for(

@@ -690,7 +690,11 @@ class Profile(ExportModelOperationsMixin("profile"), models.Model):
                 return CompleteSignupResult(CompleteSignupOutcome.STATE_LOCKED)
 
             if triggered_by == SignupTriggeredBy.ADMIN_OVERRIDE_ACTIVATE:
+                # Imported here because subscriptions imports this module.
+                from subscriptions import records
+
                 locked.add_default_access()
+                records.settle_held_payment(locked)
             else:
                 if (
                     config.ENABLE_STRIPE_MEMBERSHIP_PAYMENTS

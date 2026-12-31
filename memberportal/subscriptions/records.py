@@ -26,7 +26,7 @@ from django.db.models import Q
 from django.utils import timezone
 
 from . import transitions
-from .models import Subscription
+from .models import Payment, Subscription
 from .transitions import Event, Outcome
 
 logger = logging.getLogger("billing")
@@ -300,8 +300,58 @@ def mark_cancelling(profile, event, now=None):
 
 
 def mark_active(profile, event, now=None):
-    """The member's subscription runs on: resumed, or paid for."""
-    return _change_status(profile, event, Outcome.TO_ACTIVE, "active", now)
+    """The member's subscription runs on: resumed, or paid for.
+
+    An invoice signup that was cancelled and resumed before its first payment
+    goes back to waiting for it, as "pending".
+    """
+    status = "active"
+    if event is Event.RESUME and _awaits_first_payment(profile):
+        status = "pending"
+    return _change_status(profile, event, Outcome.TO_ACTIVE, status, now)
+
+
+def _payment_states(profile):
+    """The states of the payments recorded for the member's Stripe
+    subscription, on whichever of their rows."""
+    if not profile.stripe_subscription_id:
+        return set()
+    return set(
+        Payment.objects.filter(
+            subscription__payer=profile,
+            subscription__external_ref=profile.stripe_subscription_id,
+        )
+        .order_by()
+        .values_list("state", flat=True)
+    )
+
+
+def _awaits_first_payment(profile):
+    """Whether the member's invoice signup is known to have never been paid.
+
+    An active member has paid, and one with no payments recorded may have,
+    before MemberMatters recorded them.
+    """
+    states = _payment_states(profile)
+    return (
+        profile.billing_method == "invoice"
+        and profile.state != "active"
+        and bool(states)
+        and Payment.State.PAID not in states
+    )
+
+
+def settle_held_payment(profile, now=None):
+    """Let a payment that was held by a lock take effect on the status.
+
+    The lock kept the member "pending" when they paid. Called when an admin
+    makes them a member. Does nothing unless the payment is recorded.
+    """
+    if (
+        profile.subscription_status == "pending"
+        and Payment.State.PAID in _payment_states(profile)
+    ):
+        mark_active(profile, Event.PAYMENT, now)
 
 
 def end(profile, event, now=None):

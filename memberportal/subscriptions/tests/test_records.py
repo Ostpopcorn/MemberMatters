@@ -10,7 +10,7 @@ from django.utils import timezone
 
 from profile.models import Profile
 from subscriptions import records
-from subscriptions.models import Subscription
+from subscriptions.models import Payment, Subscription
 from subscriptions.transitions import Event, TransitionRefused
 from tests.factories import PaymentPlanFactory, ProfileFactory
 
@@ -193,6 +193,43 @@ class TestAddEnded:
         assert ended.cancelled_at == ended_at
         assert Profile.objects.get(pk=member.pk).current_subscription == current
         assert columns(member)[1:] == ("sub_1", "active")
+
+
+class TestResumingAnInvoiceSignup:
+    """One cancelled before its first payment goes back to waiting for it."""
+
+    def resume(self, *states, **fields):
+        fields = {"billing_method": "invoice", "state": "noob", **fields}
+        member = subscribed(status="cancelling", **fields)
+        records.adopt_profile_columns(locked(member))
+        for number, state in enumerate(states):
+            Payment.objects.create(
+                subscription=member.subscriptions.get(),
+                state=state,
+                amount_cents=5500,
+                currency="sek",
+                external_ref=f"in_{number}",
+            )
+        records.mark_active(locked(member), Event.RESUME)
+        return columns(member)[2]
+
+    def test_never_paid(self):
+        assert self.resume(Payment.State.UNPAID) == "pending"
+
+    def test_paid_once(self):
+        assert self.resume(Payment.State.PAID, Payment.State.UNPAID) == "active"
+
+    def test_a_card_member(self):
+        assert self.resume(Payment.State.UNPAID, billing_method="card") == "active"
+
+    def test_payments_from_before_they_were_recorded(self):
+        """Nothing recorded, or only the latest renewal, says nothing about
+        whether an earlier payment was made."""
+        assert self.resume() == "active"
+        assert (
+            self.resume(Payment.State.UNPAID, state="active", subscription_id="sub_2")
+            == "active"
+        )
 
 
 class TestACancelledSubscriptionIsNeverRevived:
