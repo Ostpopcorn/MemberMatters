@@ -8,11 +8,13 @@ from io import StringIO
 import pytest
 import stripe
 from django.core.management import CommandError, call_command
+from django.db import OperationalError
 
 from api_admin_tools.models import PaymentPlan
 from api_billing.backfill import Backfill
 from integrity.stripe_reader import StripeReader
 from profile.models import Profile
+from subscriptions import payments
 from subscriptions.models import Payment, Subscription
 from tests.factories import PaymentPlanFactory, ProfileFactory
 
@@ -372,6 +374,77 @@ class TestHistory:
         backfill()
 
         assert not member.subscriptions.filter(external_ref="sub_old").exists()
+
+
+class TestABusyDatabase:
+    """SQLite answers "database is locked" while something else writes."""
+
+    @pytest.fixture
+    def busy(self, monkeypatch):
+        """Fail the first `times` saves of an invoice, after a write."""
+        delays = []
+        monkeypatch.setattr("api_billing.backfill.time.sleep", delays.append)
+        record = payments.record
+
+        def _busy(invoice_id, times):
+            left = [times]
+
+            def fail(row, reported):
+                payment = record(row, reported)
+                if reported.external_ref == invoice_id and left[0]:
+                    left[0] -= 1
+                    raise OperationalError("database is locked")
+                return payment
+
+            monkeypatch.setattr(payments, "record", fail)
+            return delays
+
+        return _busy
+
+    def two_members(self, fake_stripe):
+        for number in (1, 2):
+            subscriber(
+                subscription_id=f"sub_{number}", stripe_customer_id=f"cus_{number}"
+            )
+            fake_stripe.add(f"sub_{number}", customer=f"cus_{number}")
+            fake_stripe.invoice(f"sub_{number}", f"in_{number}")
+
+    def test_a_save_is_tried_again_and_counted_once(self, fake_stripe, busy):
+        self.two_members(fake_stripe)
+        delays = busy("in_1", times=2)
+
+        result = backfill()
+
+        assert len(delays) == 2
+        assert result.errors == []
+        assert (result.payments, result.dated) == (2, 2)
+        assert Payment.objects.count() == 2
+
+    def test_one_that_stays_busy_is_reported_and_the_run_goes_on(
+        self, fake_stripe, busy
+    ):
+        self.two_members(fake_stripe)
+        busy("in_1", times=99)
+
+        result = backfill()
+
+        [error] = result.errors
+        assert "sub_1" in error and "database is locked" in error
+        assert Payment.objects.get().external_ref == "in_2"
+        assert (result.payments, result.dated) == (1, 1)
+
+    def test_an_ended_subscription_is_added_whole_or_not_at_all(
+        self, fake_stripe, busy
+    ):
+        ProfileFactory(stripe_customer_id=CUSTOMER)
+        fake_stripe.add("sub_old", status="canceled", ended_at=FEB_1)
+        fake_stripe.invoice("sub_old", "in_old")
+        busy("in_old", times=99)
+
+        result = backfill(history=True)
+
+        assert result.added == 0
+        assert not Subscription.objects.exists()
 
 
 class TestCommand:

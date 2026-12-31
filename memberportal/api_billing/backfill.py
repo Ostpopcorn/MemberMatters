@@ -15,13 +15,17 @@ BILLING_AUDIT_MAX_RPS and stops at its request budget. Stripe is read before
 the member's Profile row is locked, so no lock is held across a request.
 
 Safe to run again: a second run over the same Stripe data changes nothing. A
-subscription Stripe no longer has is reported and left as it is.
+subscription Stripe no longer has is reported and left as it is. One that can't
+be saved because the database is busy, as SQLite is while something else
+writes, is tried again, then reported and skipped.
 """
 
+import collections
 import dataclasses
+import time
 
 import stripe
-from django.db import transaction
+from django.db import OperationalError, connection, transaction
 
 from api_admin_tools.models import PaymentPlan
 from integrity.snapshot import describe_error
@@ -36,6 +40,9 @@ from .invoices import reported_payment
 
 # What a read returns when Stripe answers that the object doesn't exist.
 MISSING = object()
+
+# How long to wait before each new try at saving to a busy database, in seconds.
+SAVE_RETRY_DELAYS = (0.5, 2)
 
 
 @dataclasses.dataclass
@@ -209,16 +216,46 @@ class Backfill:
         self.result.subscriptions += 1
         self.result.invoices += len(invoices)
 
-        with transaction.atomic():
-            payer = Profile.objects.select_for_update().get(pk=profile_id)
+        def save(payer, counts):
             for row in Subscription.objects.filter(
                 payer=payer, external_ref=subscription_id
             ):
                 if records.set_dates(row, **_dates(row, stripe_subscription)):
-                    self.result.dated += 1
-            self._record_invoices(payer, subscription_id, invoices)
-            if self.dry_run:
-                transaction.set_rollback(True)
+                    counts["dated"] += 1
+            self._record_invoices(payer, subscription_id, invoices, counts)
+
+        self._save(profile_id, subscription_id, save)
+
+    def _save(self, profile_id, subscription_id, save):
+        """Run save(payer, counts) in one transaction, with the member's Profile
+        row locked, and add what it counted to the result.
+
+        A busy database gets another try, from the start. If it stays busy,
+        the subscription is noted as an error and the run goes on.
+        """
+        for delay in (*SAVE_RETRY_DELAYS, None):
+            counts = collections.Counter()
+            try:
+                with transaction.atomic():
+                    payer = Profile.objects.select_for_update().get(pk=profile_id)
+                    save(payer, counts)
+                    if self.dry_run:
+                        transaction.set_rollback(True)
+            except OperationalError as error:
+                if not connection.in_atomic_block:
+                    # A lost connection is opened again by the next query.
+                    connection.close_if_unusable_or_obsolete()
+                if delay is None:
+                    self.result.errors.append(
+                        f"Couldn't save {subscription_id}: {error}. Run the "
+                        "backfill again to fill it in."
+                    )
+                    return
+                time.sleep(delay)
+                continue
+            for name, count in counts.items():
+                setattr(self.result, name, getattr(self.result, name) + count)
+            return
 
     def _history(self, profile_id):
         customer = Profile.objects.filter(pk=profile_id).values_list(
@@ -251,34 +288,37 @@ class Backfill:
             self.result.subscriptions += 1
             self.result.invoices += len(invoices)
 
-            with transaction.atomic():
-                payer = Profile.objects.select_for_update().get(pk=profile_id)
-                # Recorded since the listing, by a run beside this one.
-                if not payer.subscriptions.filter(
-                    external_ref=subscription_id
-                ).exists():
-                    records.add_ended(
-                        payer,
-                        external_ref=subscription_id,
-                        plan=_plan(stripe_subscription),
-                        billing_method=(
-                            "invoice"
-                            if stripe_subscription.get("collection_method")
-                            == "send_invoice"
-                            else "card"
-                        ),
-                        started_at=_started(stripe_subscription),
-                        cancelled_at=from_unix(
-                            stripe_subscription.get("ended_at")
-                            or stripe_subscription.get("canceled_at")
-                        ),
-                    )
-                    self.result.added += 1
-                self._record_invoices(payer, subscription_id, invoices)
-                if self.dry_run:
-                    transaction.set_rollback(True)
+            self._save(
+                profile_id,
+                subscription_id,
+                lambda payer, counts: self._add_ended(
+                    payer, stripe_subscription, invoices, counts
+                ),
+            )
 
-    def _record_invoices(self, payer, subscription_id, invoices):
+    def _add_ended(self, payer, stripe_subscription, invoices, counts):
+        subscription_id = stripe_subscription["id"]
+        # Recorded since the listing, by a run beside this one.
+        if not payer.subscriptions.filter(external_ref=subscription_id).exists():
+            records.add_ended(
+                payer,
+                external_ref=subscription_id,
+                plan=_plan(stripe_subscription),
+                billing_method=(
+                    "invoice"
+                    if stripe_subscription.get("collection_method") == "send_invoice"
+                    else "card"
+                ),
+                started_at=_started(stripe_subscription),
+                cancelled_at=from_unix(
+                    stripe_subscription.get("ended_at")
+                    or stripe_subscription.get("canceled_at")
+                ),
+            )
+            counts["added"] += 1
+        self._record_invoices(payer, subscription_id, invoices, counts)
+
+    def _record_invoices(self, payer, subscription_id, invoices, counts):
         for invoice in invoices:
             reported = reported_payment(invoice)
             if reported is None:
@@ -293,4 +333,4 @@ class Backfill:
                 .first()
             )
             if payments.record(row, reported).version != before:
-                self.result.payments += 1
+                counts["payments"] += 1
