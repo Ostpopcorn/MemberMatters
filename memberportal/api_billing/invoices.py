@@ -25,12 +25,15 @@ STATE_FOR_STATUS = {
 
 
 def _period(invoice):
-    """The time the invoice's lines pay for.
+    """The time the invoice's subscription lines pay for.
 
     The invoice's own period_start and period_end describe the period before
-    it, for usage billing, so the lines are read instead.
+    it, for usage billing, so the lines are read instead. A one-off charge
+    billed along with a renewal is dated when it was added, so its line only
+    counts on an invoice with no subscription line.
     """
     lines = (invoice.get("lines") or {}).get("data") or []
+    lines = [line for line in lines if invoice_line_is_subscription(line)] or lines
     periods = [line.get("period") or {} for line in lines]
     starts = [period["start"] for period in periods if period.get("start")]
     ends = [period["end"] for period in periods if period.get("end")]

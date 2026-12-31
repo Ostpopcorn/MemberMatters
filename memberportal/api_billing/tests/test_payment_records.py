@@ -18,6 +18,7 @@ from .conftest import CUSTOMER_ID, SUBSCRIPTION_ID, build_event, build_invoice
 JAN_1 = 1767225600  # 2026-01-01 00:00 UTC
 FEB_1 = 1769904000  # 2026-02-01 00:00 UTC
 JAN_15 = 1768435200  # 2026-01-15 00:00 UTC
+MAR_1 = 1772323200  # 2026-03-01 00:00 UTC
 
 
 def when(timestamp):
@@ -332,6 +333,16 @@ class TestWebhooksRecordPayments:
         assert payment().subscription == payments.subscription_for(
             subscribed_member, SUBSCRIPTION_ID, when(raised)
         )
+
+    @pytest.mark.parametrize("schema", ["legacy", "basil"])
+    def test_a_one_off_charge_doesnt_stretch_the_period(self, schema):
+        fee = line(schema, "price_fee", JAN_15, JAN_15, kind="invoice")
+        renewal = line(schema, "price_monthly", FEB_1, MAR_1)
+
+        reported = reported_payment(paid(schema, lines={"data": [fee, renewal]}))
+
+        assert reported.period_start == when(FEB_1)
+        assert reported.period_end == when(MAR_1)
 
     def test_a_one_off_invoice_is_not_recorded(self, send, subscribed_member):
         send("invoice.finalized", stripe_invoice(subscription=None))
